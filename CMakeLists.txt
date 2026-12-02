@@ -320,3 +320,7 @@ configure_file(cmake/llama.pc.in
 
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/llama.pc"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+if(TARGET ggml-cuda)
+    set_target_properties(ggml-cuda PROPERTIES UNITY_BUILD OFF)
+endif()

@@ -92,6 +92,7 @@ struct llama_context {
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
+    const ggml_tensor * get_embeddings_layer_inp_device();
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -120,6 +121,8 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_device(bool enable);
+    void embeddings_layer_inp_consumed(llama_context * consumer);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
@@ -262,6 +265,14 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    bool vocab_shortlist_init(const int32_t * ids, size_t n, uint32_t rows_per_seq);
+    void vocab_shortlist_reset(llama_seq_id seq_id);
+    uint32_t vocab_shortlist_add(llama_seq_id seq_id, const llama_token * tokens, size_t n);
+    bool vocab_shortlist_init_rows(const int32_t * ids, size_t n, uint32_t rows_per_seq);
+    void vocab_shortlist_convert(llama_token token, int64_t row);
+    void vocab_shortlist_map(llama_token token, int32_t row);
+    bool vocab_shortlist_inputs(const llama_batch_ext & batch);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -325,6 +336,14 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+    bool                    layer_inp_device = false;
+    ggml_context_ptr        ctx_layer_inp_dev;
+    ggml_context_ptr        ctx_layer_inp_views;
+    ggml_backend_buffer_ptr buf_layer_inp_dev;
+    ggml_tensor *           t_layer_inp_dev = nullptr;
+    ggml_backend_event_ptr  layer_inp_event;
+    bool                    layer_inp_event_pending = false;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
@@ -427,6 +446,8 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    std::unique_ptr<llama_vocab_shortlist> vocab_shortlist;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;

@@ -69,4 +69,42 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+    const struct llama_vocab_shortlist * vocab_shortlist = nullptr;
+};
+
+struct llama_vocab_shortlist {
+    ggml_context * ctx = nullptr;
+    ggml_backend_buffer_t buffer = nullptr;
+    const ggml_tensor * source = nullptr;
+    ggml_tensor * rows = nullptr;
+    ggml_tensor * ids = nullptr;
+    ggml_tensor * request_rows = nullptr;
+    ggml_tensor * request_ids = nullptr;
+    int64_t n_vocab = 0;
+    size_t row_bytes = 0;
+    uint32_t rows_per_seq = 0;
+    std::vector<uint8_t> fixed;
+    std::vector<int32_t> slot_of;
+    std::vector<int32_t> slot_token;
+    std::vector<uint64_t> slot_seqs;
+    std::vector<uint32_t> seq_rows;
+    std::vector<uint8_t> row;
+    ggml_tensor * table = nullptr;
+    ggml_tensor * input_map = nullptr;
+    const ggml_tensor * convert_source = nullptr;
+    int64_t n_fixed = 0;
+    int64_t n_request = 0;
+    int64_t n_input = 0;
+    size_t input_next = 0;
+    std::vector<int32_t> row_of;
+    std::vector<int32_t> input_token;
+    std::vector<uint8_t> input_pinned;
+    std::vector<uint8_t> source_row;
+    std::vector<float> values;
+
+    llama_vocab_shortlist() = default;
+    llama_vocab_shortlist(const llama_vocab_shortlist &) = delete;
+    llama_vocab_shortlist & operator=(const llama_vocab_shortlist &) = delete;
+    ~llama_vocab_shortlist();
 };

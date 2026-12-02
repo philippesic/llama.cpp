@@ -115,6 +115,10 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    # Fixed A8 must preserve tiny finite values/reciprocal-overflow fallback.
+    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        set_source_files_properties(w1a1.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
+    endif()
     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/fattn-mma*.cu")

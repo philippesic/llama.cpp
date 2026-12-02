@@ -261,7 +261,16 @@ struct llama_layer_switch_lora {
     struct ggml_tensor * b_down = nullptr;
 };
 
+// Fixed row-scaled packed W1A8 projection; ordinary models leave both null.
+struct llama_w1a8_linear {
+    struct ggml_tensor * packed = nullptr;
+    struct ggml_tensor * scales = nullptr;
+    int64_t logical_k = 0;
+};
+
 struct llama_layer {
+    llama_w1a8_linear wq_w1a8, wk_w1a8, wv_w1a8, wo_w1a8;
+    llama_w1a8_linear ffn_gate_w1a8, ffn_up_w1a8, ffn_down_w1a8;
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
     struct ggml_tensor * attn_norm_b     = nullptr;
@@ -767,6 +776,9 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    bool eagle_w1a8 = false;
+    llama_w1a8_linear fc_w1a8, output_w1a8;
+
 
     // NVFP4 per-tensor scale2, input_scale for LM head
     struct ggml_tensor * output_s    = nullptr;
@@ -814,6 +826,8 @@ struct llama_model {
     struct ggml_tensor * fc_s    = nullptr;
     struct ggml_tensor * fc_in_s = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+    std::vector<int32_t> dflash_vocab_shortlist;
+    struct ggml_tensor * dflash_shortlist_rows = nullptr;
 
     // dspark
     struct ggml_tensor * dspark_markov_w1   = nullptr;

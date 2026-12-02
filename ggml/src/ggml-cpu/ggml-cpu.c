@@ -24,6 +24,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fenv.h>
 #include <time.h>
 #include <math.h>
 #include <stdlib.h>
@@ -1751,6 +1752,64 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// Native fixed row-A8 reference. No implicit allocation/workspace is needed.
+static void ggml_compute_forward_w1ax_pack(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    GGML_ASSERT(ggml_w1ax_is_supported(dst));
+    GGML_ASSERT(fegetround() == FE_TONEAREST);
+    const struct ggml_tensor * acts = dst->src[0];
+    const int64_t k = acts->ne[0], n = acts->ne[1];
+    const struct ggml_w1ax_pack_layout layout = ggml_w1ax_pack_layout(k, n, 8);
+    int8_t * codes = (int8_t *) dst->data;
+    float * scales = (float *) ((uint32_t *) dst->data + layout.scale_offset);
+    if (params->ith == 0) memset(codes + k*n, 0, (size_t) (layout.codes_words*4 - k*n));
+    for (int64_t token = params->ith; token < n; token += params->nth) {
+        const float * row = (const float *) acts->data + token*k;
+        float absmax = 0.0f;
+        for (int64_t i = 0; i < k; ++i) {
+            GGML_ASSERT(isfinite(row[i]));
+            absmax = fmaxf(absmax, fabsf(row[i]));
+        }
+        scales[token] = absmax/127.0f;
+        const float inv = absmax == 0.0f ? 0.0f : 127.0f/absmax;
+        for (int64_t i = 0; i < k; ++i) {
+            // fixed_w1a8_finite_reciprocal_v2: tiny finite rows use F64
+            // divide-then-multiply, cast to F32 before integer RNE.
+            const float normalized = absmax == 0.0f ? 0.0f : isfinite(inv) ? row[i]*inv :
+                (float) ((double) row[i]/(double) absmax*127.0);
+            codes[token*k + i] = (int8_t) fmaxf(-127.0f, fminf(127.0f, nearbyintf(normalized)));
+        }
+    }
+}
+
+static void ggml_compute_forward_w1a1_mul_mat(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    GGML_ASSERT(ggml_w1ax_is_supported(dst));
+    const struct ggml_tensor * weights = dst->src[0];
+    const struct ggml_tensor * scales = dst->src[1];
+    const struct ggml_tensor * acts = dst->src[2];
+    const int64_t k = acts->ne[0], n = acts->ne[1], m = weights->ne[1], words = (k+31)/32;
+    const struct ggml_w1ax_pack_layout layout = ggml_w1ax_pack_layout(k, n, 8);
+    const uint32_t * weight_data = (const uint32_t *) weights->data;
+    const float * scale_data = (const float *) scales->data;
+    const int8_t * codes = (const int8_t *) dst->src[3]->data;
+    const float * beta = (const float *) ((const uint32_t *) dst->src[3]->data + layout.scale_offset);
+    float * output = (float *) dst->data;
+    for (int64_t token = 0; token < n; ++token) {
+        for (int64_t row = params->ith; row < m; row += params->nth) {
+            GGML_ASSERT(isfinite(scale_data[row]) && scale_data[row] >= 0.0f && !signbit(scale_data[row]));
+            GGML_ASSERT(isfinite(beta[token]) && beta[token] >= 0.0f && !signbit(beta[token]));
+            int32_t sum = 0;
+            for (int64_t i = 0; i < k; ++i) {
+                const int sign = (weight_data[row*words + i/32] >> (i%32)) & 1u ? 1 : -1;
+                sum += sign*(int32_t) codes[token*k + i];
+            }
+            volatile float weighted = (float) sum * scale_data[row];
+            output[token*m + row] = weighted * beta[token];
+        }
+    }
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
@@ -1875,6 +1934,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_L2_NORM:
             {
                 ggml_compute_forward_l2_norm(params, tensor);
+            } break;
+        case GGML_OP_W1AX_PACK:
+            {
+                ggml_compute_forward_w1ax_pack(params, tensor);
+            } break;
+        case GGML_OP_W1A1_MUL_MAT:
+            {
+                ggml_compute_forward_w1a1_mul_mat(params, tensor);
             } break;
         case GGML_OP_MUL_MAT:
             {
@@ -2376,6 +2443,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_L2_NORM:
         case GGML_OP_GROUP_NORM:
         case GGML_OP_CONCAT:
+        case GGML_OP_W1AX_PACK:
+        case GGML_OP_W1A1_MUL_MAT:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_OUT_PROD:
@@ -2898,6 +2967,11 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_COUNT_EQUAL:
                     {
                         cur = ggml_type_size(node->type)*n_tasks;
+                    } break;
+                case GGML_OP_W1AX_PACK:
+                case GGML_OP_W1A1_MUL_MAT:
+                    {
+                        cur = 0; // explicit packed graph source, no scratch
                     } break;
                 case GGML_OP_MUL_MAT:
                     {

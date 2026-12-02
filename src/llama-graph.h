@@ -131,6 +131,21 @@ protected:
 
 using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 
+class llm_graph_input_embd_dev : public llm_graph_input_i {
+public:
+    llm_graph_input_embd_dev(const ggml_tensor * src, int64_t row0) : src(src), row0(row0) {}
+    virtual ~llm_graph_input_embd_dev() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch->embd_dev == src && ubatch->embd_dev_row0 == row0);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const ggml_tensor * src;
+    const int64_t row0;
+};
+
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
@@ -771,6 +786,18 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+};
+
+class llm_graph_input_vocab_shortlist : public llm_graph_input_i {
+public:
+    llm_graph_input_vocab_shortlist(const llama_vocab_shortlist * shortlist) : shortlist(shortlist) {}
+    virtual ~llm_graph_input_vocab_shortlist() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const llama_vocab_shortlist * shortlist;
+    ggml_tensor * mask = nullptr;
 };
 
 //

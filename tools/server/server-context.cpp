@@ -2799,7 +2799,8 @@ private:
         return true;
     }
 
-    static bool ckpt_read_buf(std::ifstream & ifs, std::vector<uint8_t> & buf, size_t n_avail, size_t & n_read) {
+    template <typename Bytes>
+    static bool ckpt_read_buf(std::ifstream & ifs, Bytes & buf, size_t n_avail, size_t & n_read) {
         uint64_t n = 0;
         // check the size against the bytes left in the file before allocating, the size field may be corrupted
         if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
@@ -2814,7 +2815,8 @@ private:
         n_written += size;
     }
 
-    static void ckpt_write_buf(std::ofstream & ofs, const std::vector<uint8_t> & buf, size_t & n_written) {
+    template <typename Bytes>
+    static void ckpt_write_buf(std::ofstream & ofs, const Bytes & buf, size_t & n_written) {
         const uint64_t n = buf.size();
         ckpt_write(ofs, &n, sizeof(n), n_written);
         if (n > 0) {
@@ -5031,7 +5033,10 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            const bool can_drop_stop_tail =
+                ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_draft <= llama_n_rs_seq(ctx_tgt));
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5048,6 +5053,11 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    if (can_drop_stop_tail && i + 1 < ids.size()) {
+                        slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - (int) (ids.size() - 1 - i));
+                    }
+                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -5055,6 +5065,8 @@ private:
                     return;
                 }
             }
+
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             slot.print_timings_tg();
 

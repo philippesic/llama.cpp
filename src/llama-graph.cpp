@@ -76,6 +76,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
     if (ubatch->embd && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
+        GGML_ASSERT(ubatch->embd_dev == nullptr && "this graph does not read device embedding rows");
 
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -125,8 +126,14 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
     return n;
 }
 
+bool llm_graph_input_embd_dev::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.embd_dev == src && params.ubatch.embd_dev_row0 == row0;
+}
+
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
+
+    res &= params.ubatch.embd_dev == nullptr;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
@@ -1441,6 +1448,34 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     }
 
     return res;
+}
+
+void llm_graph_input_vocab_shortlist::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(mask && shortlist);
+    const int64_t n_rows = mask->ne[0];
+    const int64_t n_columns = mask->ne[1];
+    std::vector<float> values((size_t) (n_rows * n_columns), -INFINITY);
+    int64_t column = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens && column < n_columns; ++i) {
+        if (ubatch->output && !ubatch->output[i]) {
+            continue;
+        }
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        if (seq_id >= 0 && seq_id < 64) {
+            const uint64_t bit = uint64_t(1) << seq_id;
+            for (int64_t r = 0; r < n_rows; ++r) {
+                if (shortlist->slot_seqs[(size_t) r] & bit) {
+                    values[(size_t) (column * n_rows + r)] = 0.0f;
+                }
+            }
+        }
+        ++column;
+    }
+    ggml_backend_tensor_set(mask, values.data(), 0, ggml_nbytes(mask));
+}
+
+bool llm_graph_input_vocab_shortlist::can_reuse(const llm_graph_params & params) {
+    return mask && params.cparams.vocab_shortlist == shortlist && mask->ne[1] == (int64_t) params.n_outputs;
 }
 
 llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {

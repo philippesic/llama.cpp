@@ -86,6 +86,11 @@ bool llama_batch_allocr::init(
 
     const bool mixed = n_tok_only > 0 && n_embd_only > 0;
 
+    if (batch_inp.embd_device && (mixed || n_both > 0 || batch_inp.embd_dev == nullptr)) {
+        LLAMA_LOG_ERROR("%s: device embedding rows need an embedding-only batch with a device source\n", __func__);
+        return false;
+    }
+
     if (mixed && !allow_mixed) {
         LLAMA_LOG_ERROR("%s: this model or context does not support batches mixing token and embedding entries\n", __func__);
         return false;
@@ -129,9 +134,12 @@ bool llama_batch_allocr::init(
                 std::copy(src, src + n_embd, embd_vec.data() + (size_t) i*n_embd);
             }
         }
-    } else if (has_embd) {
+    } else if (has_embd && !batch_inp.embd_device) {
         embd_vec = batch_inp.embd;
     }
+
+    embd_dev      = batch_inp.embd_device ? batch_inp.embd_dev : nullptr;
+    embd_dev_row0 = batch_inp.embd_device ? batch_inp.embd_dev_row0 : 0;
 
     if (has_state) {
         state_vec = batch_inp.state;
@@ -229,7 +237,7 @@ bool llama_batch_allocr::init(
 
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
-    batch.embd     = has_embd  ? embd_vec.data()  : nullptr;
+    batch.embd     = has_embd  ? (embd_dev ? llama_ubatch_embd_device_marker() : embd_vec.data()) : nullptr;
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -836,6 +844,8 @@ void llama_batch_allocr::clear() {
 
     token_vec   .clear();
     embd_vec    .clear();
+    embd_dev      = nullptr;
+    embd_dev_row0 = 0;
     is_embd_vec .clear();
     state_vec   .clear();
     seq_id_data .clear();
@@ -882,7 +892,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool use_embd  = batch.embd  && !(mixed_batch && n_embd_rows == 0);
     const bool has_state = !state_vec.empty();
 
-    const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
+    const bool    on_device   = use_embd && embd_dev != nullptr;
+    const int64_t n_embd_all  = use_embd && !on_device ? (int64_t) n_tokens*n_embd : 0;
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
 
@@ -908,7 +919,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (use_embd) {
+        if (on_device) {
+            GGML_ASSERT(idxs[i] == idxs[0] + (int32_t) i && "device embedding rows must stay contiguous");
+        } else if (use_embd) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -965,7 +978,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
-        /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
+        /*.embd         =*/ use_embd  ? (on_device ? llama_ubatch_embd_device_marker() : udata->embd.data()) : nullptr,
         /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
@@ -977,6 +990,11 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
         /*.data         =*/ std::move(udata),
     };
+
+    if (on_device) {
+        res.embd_dev      = embd_dev;
+        res.embd_dev_row0 = embd_dev_row0 + idxs[0];
+    }
 
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);
@@ -1190,6 +1208,37 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     n_embd = 0;
+    embd_device   = false;
+    embd_dev      = nullptr;
+    embd_dev_row0 = 0;
+}
+
+float * llama_ubatch_embd_device_marker() {
+    static float marker = 0.0f;
+    return &marker;
+}
+
+bool llama_batch_ext::set_token_embd_device(int32_t idx) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || n_embd_inp_enc == 0 || !embd.empty()) {
+        return false;
+    }
+    if (n_embd == 0) {
+        n_embd = n_embd_inp_enc;
+    } else if (n_embd != n_embd_inp_enc) {
+        return false;
+    }
+
+    token & t = tokens[idx];
+
+    if (t.has_embd) {
+        return false;
+    }
+
+    t.has_embd  = true;
+    t.embd_off  = 0;
+    embd_device = true;
+
+    return true;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1239,7 +1288,7 @@ bool llama_batch_ext::set_token_embd(int32_t idx, llama_embd embd_in) {
     if (idx < 0 || idx >= (int32_t) tokens.size()) {
         return false;
     }
-    if (!embd_in.data) {
+    if (!embd_in.data || embd_device) {
         return false;
     }
 
@@ -1375,6 +1424,22 @@ int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, l
         return -2;
     }
     return idx;
+}
+
+int32_t llama_batch_ext_add_embd_device(llama_batch_ext * batch, llama_seq_id seq_id) {
+    int32_t idx = batch->add_token(seq_id);
+    if (idx < 0) {
+        return idx;
+    }
+    if (!batch->set_token_embd_device(idx)) {
+        return -2;
+    }
+    return idx;
+}
+
+void llama_batch_ext_set_embd_device(llama_batch_ext * batch, const struct ggml_tensor * src, int64_t row0) {
+    batch->embd_dev      = src;
+    batch->embd_dev_row0 = row0;
 }
 
 bool llama_batch_ext_add_seq(llama_batch_ext * batch, int32_t idx, llama_seq_id seq_id) {

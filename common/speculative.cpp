@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -989,6 +990,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
+    bool                features_dev = false;
+    llama_batch_ext_ptr batch_dev;
+
     std::vector<common_sampler_ptr> smpls;
 
     // backend sampler chain per seq, attached to ctx_dft
@@ -1023,6 +1027,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // block-internal attention
     bool causal_attn = false;
+
+    bool shortlist_active = false;
+    std::vector<size_t> shortlist_seen;
+    std::vector<uint8_t> shortlist_warned;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1141,9 +1149,59 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        bool ids_ascending = true;
+        for (uint32_t k = 1; k < target_layer_ids_n; ++k) {
+            ids_ascending = ids_ascending && target_layer_ids[k] > target_layer_ids[k - 1];
+        }
+        features_dev = ids_ascending && !is_lilicorr && llama_model_dflash_device_features(model_dft) &&
+                       std::getenv("LLAMA_SPEC_HOST_FEATURES") == nullptr;
+        if (features_dev) {
+            llama_set_embeddings_layer_inp_device(ctx_tgt, true);
+            batch_dev.reset(llama_batch_ext_init(ctx_dft));
+        }
+        LOG_INF("%s: - target features handed over on the %s\n", __func__, features_dev ? "device" : "host");
+
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2 && !is_lilicorr);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        size_t n_embedded = 0;
+        const int32_t * embedded = llama_model_dflash_vocab_shortlist(model_dft, &n_embedded);
+        std::vector<int32_t> sidecar;
+        if (!this->params.shortlist.empty()) {
+            if (n_embedded > 0) {
+                throw std::runtime_error("the drafter already carries a vocabulary shortlist; refusing --spec-draft-shortlist");
+            }
+            std::ifstream input(this->params.shortlist, std::ios::binary | std::ios::ate);
+            if (!input) {
+                throw std::runtime_error("cannot read the vocabulary shortlist " + this->params.shortlist);
+            }
+            const std::streamsize size = input.tellg();
+            if (size <= 0 || size % (std::streamsize) sizeof(int32_t) != 0) {
+                throw std::runtime_error("the vocabulary shortlist must hold little-endian int32 token ids");
+            }
+            sidecar.resize((size_t) size / sizeof(int32_t));
+            input.seekg(0);
+            input.read((char *) sidecar.data(), size);
+            if (!input) {
+                throw std::runtime_error("cannot read the vocabulary shortlist " + this->params.shortlist);
+            }
+        }
+        const int32_t * shortlist_ids = n_embedded > 0 ? embedded : sidecar.data();
+        const size_t n_shortlist = n_embedded > 0 ? n_embedded : sidecar.size();
+        if (n_shortlist > 0) {
+            if (is_dflash2 || is_lilicorr || is_dspark) {
+                throw std::runtime_error("a vocabulary shortlist supports plain DFlash drafting only");
+            }
+            if (!llama_vocab_shortlist_init(ctx_dft, shortlist_ids, n_shortlist, (uint32_t) std::max(0, this->params.shortlist_request_rows))) {
+                throw std::runtime_error("the vocabulary shortlist could not be attached to the draft context");
+            }
+            shortlist_active = true;
+            shortlist_seen.assign(n_seq, 0);
+            shortlist_warned.assign(n_seq, 0);
+            LOG_INF("%s: - vocabulary shortlist: %zu tokens from %s, %d request rows per sequence\n", __func__,
+                    n_shortlist, n_embedded > 0 ? "the drafter" : this->params.shortlist.c_str(), this->params.shortlist_request_rows);
+        }
     }
 
     ~common_speculative_impl_draft_dflash() override {
@@ -1167,6 +1225,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // reseed per request rather than per round, or two identical requests differ
         dflash2_seed[seq_id] = -1;
+
+        if (shortlist_active) {
+            llama_vocab_shortlist_reset(params.ctx_dft, seq_id);
+            shortlist_seen[seq_id] = 0;
+            shortlist_warned[seq_id] = 0;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -1232,6 +1296,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                if (features_dev) {
+                    const ggml_tensor * src = llama_get_embeddings_layer_inp_device(ctx_tgt);
+                    if (!src) {
+                        GGML_ABORT("DFlash: target layer inputs not extracted on the device.");
+                    }
+                    llama_batch_ext * b = batch_dev.get();
+                    llama_batch_ext_clear(b);
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        llama_pos pos_row[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+                        for (int32_t j = 0; j < batch_inject.n_pos; ++j) {
+                            pos_row[j] = pos_arr[j];
+                        }
+                        const int32_t idx = llama_batch_ext_add_embd_device(b, seq_id);
+                        if (idx < 0 || !llama_batch_ext_set_pos(b, idx, pos_row)) {
+                            GGML_ABORT("DFlash: failed to add device feature row %d", i);
+                        }
+                    }
+                    llama_batch_ext_set_embd_device(b, src, i_batch_beg[seq_id] + offset);
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b);
+                    if (rc != 0) {
+                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+                    llama_embeddings_layer_inp_consumed(ctx_tgt, ctx_dft);
+                    continue;
+                }
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
@@ -1302,6 +1396,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             common_sampler_reset(smpls[seq_id].get());
 
+            if (shortlist_active) {
+                uint32_t refused = 0;
+                if (dp.prompt) {
+                    const llama_tokens & request = *dp.prompt;
+                    if (request.size() < shortlist_seen[seq_id]) {
+                        llama_vocab_shortlist_reset(ctx_dft, seq_id);
+                        shortlist_seen[seq_id] = 0;
+                    }
+                    refused += llama_vocab_shortlist_add(ctx_dft, seq_id, request.data() + shortlist_seen[seq_id], request.size() - shortlist_seen[seq_id]);
+                    shortlist_seen[seq_id] = request.size();
+                }
+                refused += llama_vocab_shortlist_add(ctx_dft, seq_id, &dp.id_last, 1);
+                if (refused > 0 && params.shortlist_request_rows > 0 && !shortlist_warned[seq_id]) {
+                    shortlist_warned[seq_id] = 1;
+                    LOG_WRN("%s: seq_id %d has more than %d request tokens outside the vocabulary shortlist; later ones are not scored\n",
+                            __func__, (int) seq_id, params.shortlist_request_rows);
+                }
+            }
+
             const int32_t n = (int32_t) dp.pos0;
 
             const int32_t n_draft = params.n_max;
@@ -1309,7 +1422,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !is_dflash2 && !is_lilicorr);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !is_dflash2 && !is_lilicorr && (i!=0 || is_dspark));
                 if (is_lilicorr) {
                     // For LiliCorr drafting batch, set state embeddings for use in the associated transformer head.
                     const llama_pos pos = dp.pos0 - 1;
@@ -3157,7 +3270,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
             str_stats = ", #mean acc len = " + oss.str() + ", #acc rate/pos = (" + tmp.str() + ")";
         }
 
-        SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
+        SPC_INF("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
                 common_speculative_type_to_str(impl->type).c_str(),
                 impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
                 impl->n_gen_drafts,
