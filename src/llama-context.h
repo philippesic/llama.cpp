@@ -299,7 +299,16 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    bool vocab_shortlist_init(const int32_t * ids, size_t n, uint32_t rows_per_seq);
+    void vocab_shortlist_reset(llama_seq_id seq_id);
+    uint32_t vocab_shortlist_add(llama_seq_id seq_id, const llama_token * tokens, size_t n);
+
 private:
+    bool vocab_shortlist_init_rows(const int32_t * ids, size_t n, uint32_t rows_per_seq);
+    void vocab_shortlist_convert(llama_token token, int64_t row);
+    void vocab_shortlist_map(llama_token token, int32_t row);
+    bool vocab_shortlist_inputs(const llama_batch_ext & batch);
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
@@ -530,6 +539,8 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    std::unique_ptr<llama_vocab_shortlist> vocab_shortlist;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;

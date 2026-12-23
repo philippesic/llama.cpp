@@ -37,6 +37,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_arr(LLM_KV_DFLASH_VOCAB_SHORTLIST,  dflash_vocab_shortlist,          false);
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
@@ -141,6 +142,26 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     // optional: reduced-vocab drafts ship their own lm head, full-vocab drafts can share the target's via ctx_other
     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
     output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+
+    const bool has_shortlist_rows = ml->get_tensor_meta(tn(LLM_TENSOR_TOKEN_EMBD, "shortlist").str().c_str()) != nullptr;
+    bool shortlist_rows_only = false;
+    const bool has_shortlist_rows_key = ml->get_key(LLM_KV_DFLASH_VOCAB_SHORTLIST_ROWS_ONLY, shortlist_rows_only, false);
+    if (has_shortlist_rows || has_shortlist_rows_key) {
+        if ((has_shortlist_rows_key && !shortlist_rows_only) ||
+                variant != VARIANT_DFLASH || backbone != BACKBONE_BASE ||
+                output || tok_embd || d2t || dflash_vocab_shortlist.empty()) {
+            throw std::runtime_error("invalid shortlist-only DFlash vocabulary table");
+        }
+        dflash_shortlist_rows = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "shortlist"), { n_embd, (int64_t) dflash_vocab_shortlist.size() }, 0);
+        const ggml_type stype = dflash_shortlist_rows->type;
+        const bool ok_type = stype == GGML_TYPE_F32 || stype == GGML_TYPE_F16 || stype == GGML_TYPE_BF16 ||
+                (ggml_is_quantized(stype) && !ggml_quantize_requires_imatrix(stype) && stype != GGML_TYPE_NVFP4);
+        if (!ok_type) {
+            throw std::runtime_error("unsupported shortlist-only DFlash vocabulary row type");
+        }
+        LLAMA_LOG_INFO("%s: DFlash shortlist-only vocabulary: %zu %s rows\n",
+                __func__, dflash_vocab_shortlist.size(), ggml_type_name(stype));
+    }
 
     switch (backbone) {
         case BACKBONE_BASE:           load_tensors_layers_base();           break;
@@ -514,9 +535,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
+    const llama_vocab_shortlist * shortlist = cparams.vocab_shortlist;
     ggml_tensor * inpL = model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+        : (shortlist && shortlist->input_map
+                ? ggml_get_rows(ctx0, shortlist->table, ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, shortlist->input_map, inp_tokens), n_tokens))
+                : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens));
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -654,12 +678,43 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    const llama_vocab_shortlist * shortlist = cparams.vocab_shortlist;
+    const auto & dflash_model = static_cast<const llama_model_dflash &>(model);
+    if (shortlist && (shortlist->input_map || shortlist->source == get_lm_head(*this, model)) &&
+            !model.d2t && dflash_model.variant == llama_model_dflash::VARIANT_DFLASH) {
+        if (n_outputs > 0 && n_outputs < n_tokens) {
+            cur = ggml_get_rows(ctx0, cur, build_inp_out_ids());
+        }
+        const int64_t n_columns = cur->ne[1];
+        ggml_tensor * scored = ggml_mul_mat(ctx0, shortlist->rows, cur);
+        prec_policy.apply(scored, shortlist->rows);
+        cb(scored, "result_output_shortlist", -1);
+        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, shortlist->n_vocab, n_columns), -INFINITY);
+        logits = ggml_set_rows(ctx0, logits,
+                ggml_reshape_3d(ctx0, scored, 1, shortlist->rows->ne[1], n_columns),
+                ggml_reshape_3d(ctx0, shortlist->ids, shortlist->ids->ne[0], 1, 1));
+        if (shortlist->request_rows) {
+            auto inp_shortlist = std::make_unique<llm_graph_input_vocab_shortlist>(shortlist);
+            inp_shortlist->mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, shortlist->request_rows->ne[1], n_columns);
+            ggml_set_input(inp_shortlist->mask);
+            ggml_tensor * requested = ggml_mul_mat(ctx0, shortlist->request_rows, cur);
+            prec_policy.apply(requested, shortlist->request_rows);
+            cb(requested, "result_output_request", -1);
+            requested = ggml_add(ctx0, requested, inp_shortlist->mask);
+            res->add_input(std::move(inp_shortlist));
+            logits = ggml_set_rows(ctx0, logits,
+                    ggml_reshape_3d(ctx0, requested, 1, shortlist->request_rows->ne[1], n_columns),
+                    ggml_reshape_3d(ctx0, shortlist->request_ids, shortlist->request_ids->ne[0], 1, 1));
+        }
+        cur = ggml_reshape_2d(ctx0, logits, shortlist->n_vocab, n_columns);
+    } else {
+        auto * output = get_lm_head(*this, model);
+        cur = build_lora_mm(output, cur);
 
-    // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+        if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        }
     }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output

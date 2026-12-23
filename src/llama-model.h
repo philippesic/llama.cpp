@@ -938,6 +938,8 @@ struct llama_model {
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+    std::vector<int32_t> dflash_vocab_shortlist;
+    struct ggml_tensor * dflash_shortlist_rows = nullptr;
 
     // dspark
     struct ggml_tensor * fc_norm = nullptr;

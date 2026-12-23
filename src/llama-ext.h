@@ -244,3 +244,11 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+LLAMA_API const int32_t * llama_model_dflash_vocab_shortlist(const struct llama_model * model, size_t * n);
+
+LLAMA_API bool llama_vocab_shortlist_init(struct llama_context * ctx, const int32_t * ids, size_t n, uint32_t rows_per_seq);
+
+LLAMA_API void llama_vocab_shortlist_reset(struct llama_context * ctx, llama_seq_id seq_id);
+
+LLAMA_API uint32_t llama_vocab_shortlist_add(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n);

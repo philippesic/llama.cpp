@@ -873,6 +873,18 @@ public:
     std::map<llama_seq_id, llama_sampler *> samplers;
 };
 
+class llm_graph_input_vocab_shortlist : public llm_graph_input_i {
+public:
+    llm_graph_input_vocab_shortlist(const llama_vocab_shortlist * shortlist) : shortlist(shortlist) {}
+    virtual ~llm_graph_input_vocab_shortlist() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const llama_vocab_shortlist * shortlist;
+    ggml_tensor * mask = nullptr;
+};
+
 //
 // llm_graph_result
 //
@@ -1004,6 +1016,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.vocab_shortlist         == other.cparams.vocab_shortlist         &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&

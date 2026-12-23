@@ -3381,6 +3381,11 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
 
+const int32_t * llama_model_dflash_vocab_shortlist(const llama_model * model, size_t * n) {
+    *n = model->dflash_vocab_shortlist.size();
+    return model->dflash_vocab_shortlist.empty() ? nullptr : model->dflash_vocab_shortlist.data();
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }
