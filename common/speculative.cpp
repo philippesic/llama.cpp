@@ -1009,9 +1009,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // block-internal attention
     bool causal_attn = false;
 
-    bool shortlist_active = false;
-    std::vector<size_t> shortlist_seen;
-    std::vector<uint8_t> shortlist_warned;
+    struct request_state {
+        size_t seen = 0;
+        bool warned = false;
+    };
+    std::vector<request_state> shortlist;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1176,42 +1178,34 @@ protected:
         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
 
-        size_t n_embedded = 0;
-        const int32_t * embedded = llama_model_dflash_vocab_shortlist(model_dft, &n_embedded);
+        size_t n = 0;
+        const int32_t * ids = llama_model_dflash_vocab_shortlist(model_dft, &n);
         std::vector<int32_t> sidecar;
-        if (!this->params.shortlist.empty()) {
-            if (n_embedded > 0) {
-                throw std::runtime_error("the drafter already carries a vocabulary shortlist; refusing --spec-draft-shortlist");
+        if (!params.shortlist.empty()) {
+            if (n) {
+                throw std::runtime_error("cannot override the drafter's embedded vocabulary shortlist");
             }
-            std::ifstream input(this->params.shortlist, std::ios::binary | std::ios::ate);
-            if (!input) {
-                throw std::runtime_error("cannot read the vocabulary shortlist " + this->params.shortlist);
-            }
+            std::ifstream input(params.shortlist, std::ios::binary | std::ios::ate);
             const std::streamsize size = input.tellg();
-            if (size <= 0 || size % (std::streamsize) sizeof(int32_t) != 0) {
-                throw std::runtime_error("the vocabulary shortlist must hold little-endian int32 token ids");
+            const size_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
+            if (size <= 0 || size % sizeof(int32_t) || (size_t) size > n_vocab * sizeof(int32_t)) {
+                throw std::runtime_error("invalid or missing vocabulary shortlist: " + params.shortlist);
             }
-            sidecar.resize((size_t) size / sizeof(int32_t));
-            input.seekg(0);
-            input.read((char *) sidecar.data(), size);
-            if (!input) {
-                throw std::runtime_error("cannot read the vocabulary shortlist " + this->params.shortlist);
+            n = size / sizeof(int32_t);
+            sidecar.resize(n);
+            if (!input.seekg(0).read((char *) sidecar.data(), size)) {
+                throw std::runtime_error("cannot read vocabulary shortlist: " + params.shortlist);
             }
+            ids = sidecar.data();
         }
-        const int32_t * shortlist_ids = n_embedded > 0 ? embedded : sidecar.data();
-        const size_t n_shortlist = n_embedded > 0 ? n_embedded : sidecar.size();
-        if (n_shortlist > 0) {
-            if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
-                throw std::runtime_error("a vocabulary shortlist supports plain DFlash drafting only");
+        if (n) {
+            if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || !llama_vocab_shortlist_init(ctx_dft, ids, n, params.shortlist_request_rows)) {
+                throw std::runtime_error("cannot attach vocabulary shortlist to DFlash drafter");
             }
-            if (!llama_vocab_shortlist_init(ctx_dft, shortlist_ids, n_shortlist, (uint32_t) std::max(0, this->params.shortlist_request_rows))) {
-                throw std::runtime_error("the vocabulary shortlist could not be attached to the draft context");
+            LOG_INF("%s: DFlash shortlist: %zu fixed rows, %d request rows per sequence\n", __func__, n, params.shortlist_request_rows);
+            if (params.shortlist_request_rows > 0) {
+                shortlist.resize(n_seq);
             }
-            shortlist_active = true;
-            shortlist_seen.assign(n_seq, 0);
-            shortlist_warned.assign(n_seq, 0);
-            LOG_INF("%s: - vocabulary shortlist: %zu tokens from %s, %d request rows per sequence\n", __func__,
-                    n_shortlist, n_embedded > 0 ? "the drafter" : this->params.shortlist.c_str(), this->params.shortlist_request_rows);
         }
     }
 
@@ -1239,10 +1233,9 @@ public:
             return;
         }
 
-        if (shortlist_active) {
+        if (!shortlist.empty()) {
             llama_vocab_shortlist_reset(params.ctx_dft, seq_id);
-            shortlist_seen[seq_id] = 0;
-            shortlist_warned[seq_id] = 0;
+            shortlist[seq_id] = {};
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -1398,20 +1391,23 @@ public:
 
             common_sampler_reset(smpls[seq_id].get());
 
-            if (shortlist_active) {
+            if (!shortlist.empty()) {
+                auto & state = shortlist[seq_id];
                 uint32_t refused = 0;
                 if (dp.prompt) {
                     const llama_tokens & request = *dp.prompt;
-                    if (request.size() < shortlist_seen[seq_id]) {
+                    if (request.size() < state.seen) {
                         llama_vocab_shortlist_reset(ctx_dft, seq_id);
-                        shortlist_seen[seq_id] = 0;
+                        state = {};
                     }
-                    refused += llama_vocab_shortlist_add(ctx_dft, seq_id, request.data() + shortlist_seen[seq_id], request.size() - shortlist_seen[seq_id]);
-                    shortlist_seen[seq_id] = request.size();
+                    if (state.seen < request.size()) {
+                        refused = llama_vocab_shortlist_add(ctx_dft, seq_id, request.data() + state.seen, request.size() - state.seen);
+                        state.seen = request.size();
+                    }
                 }
                 refused += llama_vocab_shortlist_add(ctx_dft, seq_id, &dp.id_last, 1);
-                if (refused > 0 && params.shortlist_request_rows > 0 && !shortlist_warned[seq_id]) {
-                    shortlist_warned[seq_id] = 1;
+                if (refused && !state.warned) {
+                    state.warned = true;
                     LOG_WRN("%s: seq_id %d has more than %d request tokens outside the vocabulary shortlist; later ones are not scored\n",
                             __func__, (int) seq_id, params.shortlist_request_rows);
                 }
