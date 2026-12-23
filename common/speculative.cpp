@@ -1009,6 +1009,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // block-internal attention
     bool causal_attn = false;
 
+    struct request_state {
+        size_t seen = 0;
+        bool warned = false;
+    };
+    std::vector<request_state> shortlist;
+
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
@@ -1171,6 +1177,36 @@ protected:
 
         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        size_t n = 0;
+        const int32_t * ids = llama_model_dflash_vocab_shortlist(model_dft, &n);
+        std::vector<int32_t> sidecar;
+        if (!params.shortlist.empty()) {
+            if (n) {
+                throw std::runtime_error("cannot override the drafter's embedded vocabulary shortlist");
+            }
+            std::ifstream input(params.shortlist, std::ios::binary | std::ios::ate);
+            const std::streamsize size = input.tellg();
+            const size_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
+            if (size <= 0 || size % sizeof(int32_t) || (size_t) size > n_vocab * sizeof(int32_t)) {
+                throw std::runtime_error("invalid or missing vocabulary shortlist: " + params.shortlist);
+            }
+            n = size / sizeof(int32_t);
+            sidecar.resize(n);
+            if (!input.seekg(0).read((char *) sidecar.data(), size)) {
+                throw std::runtime_error("cannot read vocabulary shortlist: " + params.shortlist);
+            }
+            ids = sidecar.data();
+        }
+        if (n) {
+            if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || !llama_vocab_shortlist_init(ctx_dft, ids, n, params.shortlist_request_rows)) {
+                throw std::runtime_error("cannot attach vocabulary shortlist to DFlash drafter");
+            }
+            LOG_INF("%s: DFlash shortlist: %zu fixed rows, %d request rows per sequence\n", __func__, n, params.shortlist_request_rows);
+            if (params.shortlist_request_rows > 0) {
+                shortlist.resize(n_seq);
+            }
+        }
     }
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
@@ -1195,6 +1231,11 @@ public:
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (!shortlist.empty()) {
+            llama_vocab_shortlist_reset(params.ctx_dft, seq_id);
+            shortlist[seq_id] = {};
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -1349,6 +1390,28 @@ public:
             }
 
             common_sampler_reset(smpls[seq_id].get());
+
+            if (!shortlist.empty()) {
+                auto & state = shortlist[seq_id];
+                uint32_t refused = 0;
+                if (dp.prompt) {
+                    const llama_tokens & request = *dp.prompt;
+                    if (request.size() < state.seen) {
+                        llama_vocab_shortlist_reset(ctx_dft, seq_id);
+                        state = {};
+                    }
+                    if (state.seen < request.size()) {
+                        refused = llama_vocab_shortlist_add(ctx_dft, seq_id, request.data() + state.seen, request.size() - state.seen);
+                        state.seen = request.size();
+                    }
+                }
+                refused += llama_vocab_shortlist_add(ctx_dft, seq_id, &dp.id_last, 1);
+                if (refused && !state.warned) {
+                    state.warned = true;
+                    LOG_WRN("%s: seq_id %d has more than %d request tokens outside the vocabulary shortlist; later ones are not scored\n",
+                            __func__, (int) seq_id, params.shortlist_request_rows);
+                }
+            }
 
             const int32_t n = (int32_t) dp.pos0;
 

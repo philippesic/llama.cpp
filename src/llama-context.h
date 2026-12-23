@@ -299,7 +299,14 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    bool vocab_shortlist_init(const int32_t * ids, size_t n, uint32_t rows_per_seq);
+    void vocab_shortlist_reset(llama_seq_id seq_id);
+    uint32_t vocab_shortlist_add(llama_seq_id seq_id, const llama_token * tokens, size_t n);
+
 private:
+    struct shortlist_state;
+    std::unique_ptr<shortlist_state> vocab_shortlist;
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(

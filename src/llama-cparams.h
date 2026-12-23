@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <bitset>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -83,4 +84,13 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    const struct llama_vocab_shortlist * vocab_shortlist = nullptr;
+};
+
+struct llama_vocab_shortlist {
+    ggml_tensor * table = nullptr;
+    ggml_tensor * ids   = nullptr;
+    std::vector<int32_t> row_of;
+    std::vector<std::bitset<LLAMA_MAX_SEQ>> slot_seqs;
 };

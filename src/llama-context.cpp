@@ -23,6 +23,63 @@
 #include <string>
 #include <unordered_map>
 
+struct llama_context::shortlist_state : llama_vocab_shortlist {
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buf;
+    const ggml_tensor * source;
+    uint32_t rows_per_seq;
+    std::vector<uint32_t> seq_rows;
+    std::vector<int64_t> tokens;
+    std::vector<uint8_t> encoded;
+    std::vector<float> values;
+
+    void write_row(llama_token id, int64_t row) {
+        const size_t width = source->nb[1];
+        encoded.resize(std::max(width, table->nb[1]));
+        ggml_backend_tensor_get(source, encoded.data(), id * width, width);
+        if (source->type != table->type) {
+            values.resize(source->ne[0]);
+            if (source->type == GGML_TYPE_F32) {
+                std::memcpy(values.data(), encoded.data(), width);
+            } else {
+                ggml_get_type_traits(source->type)->to_float(encoded.data(), values.data(), source->ne[0]);
+            }
+            ggml_quantize_chunk(table->type, values.data(), encoded.data(), 0, 1, table->ne[0], nullptr);
+        }
+        ggml_backend_tensor_set(table, encoded.data(), row * table->nb[1], table->nb[1]);
+    }
+
+    void prepare_inputs(const llama_batch_ext & batch, ggml_backend_sched_t sched) {
+        // Scratch rows follow the scored rows and are reused in batch order.
+        const int64_t first = ids->ne[0];
+        for (int64_t row = first; row < table->ne[1]; ++row) {
+            const llama_token id = tokens[row];
+            if (id == LLAMA_TOKEN_NULL) {
+                break;
+            }
+            if (row_of[id] == row) {
+                row_of[id] = -1;
+            }
+        }
+        int64_t row = first;
+        bool synced = false;
+        for (const auto & tok : batch.tokens) {
+            if (tok.has_embd || tok.embd_row >= 0 || row_of[tok.id] >= 0) {
+                continue;
+            }
+            if (tokens[row] != tok.id) {
+                if (!synced) {
+                    ggml_backend_sched_synchronize(sched);
+                    synced = true;
+                }
+                write_row(tok.id, row);
+                tokens[row] = tok.id;
+            }
+            row_of[tok.id] = row++;
+        }
+    }
+};
+
 //
 // llama_context
 //
@@ -2043,6 +2100,163 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+bool llama_context::vocab_shortlist_init(const int32_t * ids, size_t n, uint32_t rows_per_seq) {
+    const int64_t n_vocab = model.vocab.n_tokens();
+    const int64_t capacity = (int64_t) rows_per_seq * cparams.n_seq_max;
+    if (vocab_shortlist || !ids || n == 0 || n > (size_t) n_vocab || capacity > n_vocab - (int64_t) n ||
+            llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_DFLASH ||
+            model.d2t || model.hparams.n_lora_kv || model.hparams.dsv4_hc_mult || !model.hdmd.rot.empty()) {
+        LLAMA_LOG_ERROR("%s: invalid shortlist size or unsupported DFlash context\n", __func__);
+        return false;
+    }
+
+    const auto * rows  = model.dflash_shortlist_rows;
+    const auto * other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    const auto * owner = model.output ? &model : other;
+    const auto * source = owner ? owner->output : nullptr;
+    if (!source || !source->buffer || source->type == GGML_TYPE_NVFP4 || !ggml_is_matrix(source) ||
+            !ggml_is_contiguous(source) || source->ne[1] < n_vocab || owner->w_scales.get(source) ||
+            owner->w_scales.get_input(source) || model.prec_policy.prec_acc.count(source) ||
+            model.prec_policy.prec_src1.count(source)) {
+        LLAMA_LOG_ERROR("%s: incompatible output table\n", __func__);
+        return false;
+    }
+    if (rows) {
+        if (n != model.dflash_vocab_shortlist.size() || !std::equal(ids, ids + n, model.dflash_vocab_shortlist.begin())) {
+            LLAMA_LOG_ERROR("%s: shortlist does not match the stored rows\n", __func__);
+            return false;
+        }
+        // Tied weights can have separate placements with the same GGUF tensor name.
+        if (!owner->tok_embd || std::strcmp(source->name, owner->tok_embd->name) != 0 ||
+                source->ne[0] != rows->ne[0] || !rows->buffer || !model.output_norm->buffer ||
+                (source->type != GGML_TYPE_F32 && !ggml_get_type_traits(source->type)->to_float)) {
+            LLAMA_LOG_ERROR("%s: shortlist-only DFlash requires tied target embeddings\n", __func__);
+            return false;
+        }
+    }
+
+    auto state = std::make_unique<shortlist_state>();
+    auto & sl = *state;
+    sl.source = source;
+    sl.rows_per_seq = rows_per_seq;
+    sl.seq_rows.resize(cparams.n_seq_max);
+    sl.slot_seqs.resize(capacity);
+    sl.row_of.assign(n_vocab, -1);
+    sl.tokens.assign(ids, ids + n);
+    for (size_t i = 0; i < n; ++i) {
+        const llama_token id = ids[i];
+        if (id < 0 || id >= n_vocab || sl.row_of[id] >= 0) {
+            LLAMA_LOG_ERROR("%s: invalid or repeated shortlist token %d\n", __func__, id);
+            return false;
+        }
+        sl.row_of[id] = i;
+    }
+
+    // Scatter needs unique indices even for masked request rows.
+    const int64_t n_scores = n + capacity;
+    for (llama_token id = 0; (int64_t) sl.tokens.size() < n_scores; ++id) {
+        if (sl.row_of[id] < 0) {
+            sl.row_of[id] = sl.tokens.size();
+            sl.tokens.push_back(id);
+        }
+    }
+
+    sl.ctx.reset(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+    if (!sl.ctx) {
+        return false;
+    }
+    const int64_t n_input = rows ? cparams.n_batch : 0;
+    sl.table = ggml_new_tensor_2d(sl.ctx.get(), rows ? rows->type : source->type, source->ne[0], n_scores + n_input);
+    sl.ids = ggml_new_tensor_1d(sl.ctx.get(), GGML_TYPE_I64, n_scores);
+    ggml_set_name(sl.table, "output_shortlist.weight");
+    ggml_set_name(sl.ids, "output_shortlist.ids");
+    auto * fixed = rows ? ggml_view_2d(sl.ctx.get(), sl.table, rows->ne[0], n, sl.table->nb[1], 0) : nullptr;
+    const auto buffer = rows ? model.output_norm->buffer : source->buffer;
+    sl.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(sl.ctx.get(), ggml_backend_buffer_get_type(buffer)));
+    if (!sl.buf) {
+        LLAMA_LOG_ERROR("%s: cannot allocate shortlist\n", __func__);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(sl.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(sl.ids, sl.tokens.data(), 0, ggml_nbytes(sl.ids));
+    if (rows) {
+        ggml_backend_tensor_copy(rows, fixed);
+        for (int64_t i = n; i < n_scores; ++i) {
+            sl.write_row(sl.tokens[i], i);
+        }
+        sl.tokens.resize(n_scores + n_input, LLAMA_TOKEN_NULL);
+    } else {
+        const size_t width = source->nb[1];
+        std::vector<uint8_t> gathered(n_scores * width);
+        for (int64_t i = 0; i < n_scores;) {
+            int64_t end = i + 1;
+            while (end < n_scores && sl.tokens[end] == sl.tokens[end - 1] + 1) {
+                ++end;
+            }
+            ggml_backend_tensor_get(source, gathered.data() + i * width, sl.tokens[i] * width, (end - i) * width);
+            i = end;
+        }
+        ggml_backend_tensor_set(sl.table, gathered.data(), 0, gathered.size());
+    }
+
+    vocab_shortlist = std::move(state);
+    cparams.vocab_shortlist = vocab_shortlist.get();
+    sched_need_reserve = true;
+    return true;
+}
+
+void llama_context::vocab_shortlist_reset(llama_seq_id seq_id) {
+    if (!vocab_shortlist || (size_t) seq_id >= vocab_shortlist->seq_rows.size()) {
+        return;
+    }
+    for (auto & seqs : vocab_shortlist->slot_seqs) {
+        seqs.reset(seq_id);
+    }
+    vocab_shortlist->seq_rows[seq_id] = 0;
+}
+
+uint32_t llama_context::vocab_shortlist_add(llama_seq_id seq_id, const llama_token * tokens, size_t n) {
+    if (!vocab_shortlist || (size_t) seq_id >= vocab_shortlist->seq_rows.size()) {
+        return 0;
+    }
+    auto & sl = *vocab_shortlist;
+    const int64_t n_fixed = sl.ids->ne[0] - sl.slot_seqs.size();
+    uint32_t refused = 0;
+    auto free_slot = sl.slot_seqs.begin();
+    bool synced = false;
+    for (size_t i = 0; i < n; ++i) {
+        const llama_token id = tokens[i];
+        if ((size_t) id >= sl.row_of.size()) {
+            continue;
+        }
+        int64_t row = sl.row_of[id];
+        if (row >= 0 && (row < n_fixed || (row < sl.ids->ne[0] && sl.slot_seqs[row - n_fixed][seq_id]))) {
+            continue;
+        }
+        if (sl.seq_rows[seq_id] >= sl.rows_per_seq) {
+            ++refused;
+            continue;
+        }
+        if (row < 0 || row >= sl.ids->ne[0]) {
+            if (!synced) {
+                ggml_backend_sched_synchronize(sched.get());
+                synced = true;
+            }
+            free_slot = std::find_if(free_slot, sl.slot_seqs.end(), [](const auto & seqs) { return seqs.none(); });
+            GGML_ASSERT(free_slot != sl.slot_seqs.end());
+            row = n_fixed + (free_slot - sl.slot_seqs.begin());
+            sl.row_of[sl.tokens[row]] = -1;
+            sl.write_row(id, row);
+            sl.row_of[id] = row;
+            sl.tokens[row] = id;
+            ggml_backend_tensor_set(sl.ids, &sl.tokens[row], row * sizeof(int64_t), sizeof(int64_t));
+        }
+        sl.slot_seqs[row - n_fixed].set(seq_id);
+        ++sl.seq_rows[seq_id];
+    }
+    return refused;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -2605,6 +2819,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
                 __func__, n_tokens_all, cparams.n_batch);
         return -1;
+    }
+
+    if (model.dflash_shortlist_rows) {
+        if (!vocab_shortlist) {
+            LLAMA_LOG_ERROR("%s: shortlist-only drafter requires its vocabulary shortlist\n", __func__);
+            return -1;
+        }
+        vocab_shortlist->prepare_inputs(batch_inp, sched.get());
     }
 
     const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
@@ -5287,6 +5509,18 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     ctx->synchronize();
 
     return ctx->get_embeddings_layer_inp(lid);
+}
+
+bool llama_vocab_shortlist_init(llama_context * ctx, const int32_t * ids, size_t n, uint32_t rows_per_seq) {
+    return ctx->vocab_shortlist_init(ids, n, rows_per_seq);
+}
+
+void llama_vocab_shortlist_reset(llama_context * ctx, llama_seq_id seq_id) {
+    ctx->vocab_shortlist_reset(seq_id);
+}
+
+uint32_t llama_vocab_shortlist_add(llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n) {
+    return ctx->vocab_shortlist_add(seq_id, tokens, n);
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

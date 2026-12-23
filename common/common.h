@@ -358,6 +358,9 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    std::string shortlist;
+    int32_t shortlist_request_rows = 512;
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
