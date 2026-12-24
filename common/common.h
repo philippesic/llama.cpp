@@ -20,6 +20,9 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
+#include <type_traits>
+#include <utility>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -337,6 +340,9 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+
+    std::string shortlist;
+    int32_t shortlist_request_rows = 512;
 
     common_params_model mparams;
 
@@ -1288,6 +1294,42 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+void * common_state_alloc(size_t size, bool pooled);
+void   common_state_free(void * ptr, size_t size);
+
+template <typename T>
+struct common_state_allocator {
+    using value_type = T;
+    using propagate_on_container_copy_assignment = std::false_type;
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap            = std::true_type;
+    using is_always_equal                        = std::true_type;
+
+    bool pooled = true;
+
+    common_state_allocator() = default;
+    explicit common_state_allocator(bool pooled) : pooled(pooled) {}
+    template <typename U>
+    common_state_allocator(const common_state_allocator<U> & other) : pooled(other.pooled) {}
+
+    T * allocate(size_t n) { return static_cast<T *>(common_state_alloc(n * sizeof(T), pooled)); }
+    void deallocate(T * ptr, size_t n) { common_state_free(ptr, n * sizeof(T)); }
+
+    template <typename U>
+    void construct(U * ptr) noexcept { ::new (static_cast<void *>(ptr)) U; }
+    template <typename U, typename... Args>
+    void construct(U * ptr, Args &&... args) { ::new (static_cast<void *>(ptr)) U(std::forward<Args>(args)...); }
+
+    common_state_allocator select_on_container_copy_construction() const { return common_state_allocator(false); }
+
+    template <typename U>
+    bool operator==(const common_state_allocator<U> &) const { return true; }
+    template <typename U>
+    bool operator!=(const common_state_allocator<U> &) const { return false; }
+};
+
+using common_state_bytes = std::vector<uint8_t, common_state_allocator<uint8_t>>;
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1297,8 +1339,8 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    common_state_bytes data_tgt;
+    common_state_bytes data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

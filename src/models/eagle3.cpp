@@ -1,5 +1,9 @@
 #include "models.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <set>
+
 void llama_model_eagle3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
@@ -41,6 +45,104 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
     const int64_t n_embd_attn_input = 2 * n_embd;
 
+    uint32_t packed_version = 0;
+    eagle_w1a8 = ml->get_key("eagle3.w1a1.version", packed_version, false);
+    const std::set<std::string> expected_weights = {
+        "fc.weight", "output.weight", "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight", "blk.0.attn_output.weight", "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight", "blk.0.ffn_down.weight",
+    };
+    std::set<std::string> allowed_keys;
+    std::set<std::string> expected_packed;
+    if (eagle_w1a8) {
+        uint32_t group_size = 0, bits = 0;
+        std::vector<std::string> groups, weights;
+        std::string bit_order, sign_rule, scale_rule, arithmetic;
+        ml->get_key("eagle3.w1a1.scale_group_size", group_size);
+        ml->get_key("eagle3.w1a1.activation_bits", bits);
+        ml->get_arr("eagle3.w1a1.groups", groups);
+        ml->get_arr("eagle3.w1a1.tensors", weights);
+        ml->get_key("eagle3.w1a1.bit_order", bit_order);
+        ml->get_key("eagle3.w1a1.sign_rule", sign_rule);
+        ml->get_key("eagle3.w1a1.scale_rule", scale_rule);
+        ml->get_key("eagle3.w1a1.arithmetic", arithmetic);
+        const std::set<std::string> expected_groups = {"fusion", "attention", "ffn", "head"};
+        const char * ambient_bits = std::getenv("GGML_W1AX_ACT_BITS");
+        if (packed_version != 2 || group_size != 0 || bits != 8 || n_layer != 1 ||
+                groups.size() != 4 || std::set<std::string>(groups.begin(), groups.end()) != expected_groups ||
+                weights.size() != 9 || std::set<std::string>(weights.begin(), weights.end()) != expected_weights ||
+                bit_order != "little" || sign_rule != "nonnegative_is_one" ||
+                (scale_rule != "f32_mean_abs" && scale_rule != "f32_nonnegative_least_squares" &&
+                 scale_rule != "f32_learned_nonnegative") || arithmetic != "f32" ||
+                (ambient_bits && std::string(ambient_bits) != "8")) {
+            throw std::runtime_error("EAGLE3 packed model requires complete fixed row W1A8 v2 metadata");
+        }
+        for (const char * name : {"version", "scale_group_size", "activation_bits", "groups", "tensors",
+                                  "bit_order", "sign_rule", "scale_rule", "arithmetic"}) {
+            allowed_keys.insert(std::string("eagle3.w1a1.") + name);
+        }
+        for (const auto & weight : expected_weights) {
+            std::string audit = weight;
+            std::replace(audit.begin(), audit.end(), '.', '_');
+            for (const char * name : {"logical_k", "packed", "scale"}) {
+                allowed_keys.insert("eagle3.w1a1.tensor." + audit + "." + name);
+            }
+            expected_packed.insert(weight.substr(0, weight.size() - 7) + ".w1a1_packed");
+            expected_packed.insert(weight.substr(0, weight.size() - 7) + ".w1a1_scale");
+        }
+        LLAMA_LOG_INFO("%s: complete nine-linear fixed row W1A8, native packed signs/A8\n", __func__);
+    }
+    for (int64_t i = 0; i < gguf_get_n_kv(ml->metadata); ++i) {
+        const std::string key = gguf_get_key(ml->metadata, i);
+        if ((key.find("eagle3.w1a1.") == 0 && !allowed_keys.count(key)) ||
+                key.find("eagle3.w1a1_head.") == 0 ||
+                (eagle_w1a8 && (key.find("eagle3.affine_weights.") == 0 || key.find("eagle3.fusion_correction.") == 0))) {
+            throw std::runtime_error("unsupported EAGLE3 binary metadata: " + key);
+        }
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(ml->metadata); ++i) {
+        const std::string name = gguf_get_tensor_name(ml->metadata, i);
+        if ((name.find(".w1a1_") != std::string::npos || name.find(".w1ax_") != std::string::npos) &&
+                !expected_packed.count(name)) {
+            throw std::runtime_error("unadmitted EAGLE3 binary tensor: " + name);
+        }
+    }
+    auto load_linear = [&](llm_tensor tensor, int bid, int64_t k, int64_t rows,
+                           ggml_tensor *& dense, llama_w1a8_linear & binary, int flags = 0) {
+        if (!eagle_w1a8) {
+            dense = create_tensor(tn(tensor, "weight", bid), {k, rows}, flags);
+            return;
+        }
+        if (k <= 0 || k % 32 || k > INT32_MAX / 127 || rows <= 0) {
+            throw std::runtime_error("EAGLE3 fixed W1A8 requires positive K divisible by32 and bounded integer dots");
+        }
+        const std::string weight = tn(tensor, "weight", bid).str();
+        const std::string base = weight.substr(0, weight.size() - 7);
+        const auto * packed = ml->get_tensor_meta((base + ".w1a1_packed").c_str());
+        const auto * scales = ml->get_tensor_meta((base + ".w1a1_scale").c_str());
+        std::string audit = weight;
+        std::replace(audit.begin(), audit.end(), '.', '_');
+        uint32_t audited_k = 0;
+        std::string packed_name, scale_name;
+        ml->get_key("eagle3.w1a1.tensor." + audit + ".logical_k", audited_k);
+        ml->get_key("eagle3.w1a1.tensor." + audit + ".packed", packed_name);
+        ml->get_key("eagle3.w1a1.tensor." + audit + ".scale", scale_name);
+        if (ml->get_tensor_meta(weight.c_str()) || !packed || !scales ||
+                packed->type != GGML_TYPE_I32 || scales->type != GGML_TYPE_F32 ||
+                packed->ne[0] != (k + 31) / 32 || packed->ne[1] != rows ||
+                packed->ne[2] != 1 || packed->ne[3] != 1 ||
+                scales->ne[0] != rows || scales->ne[1] != 1 || scales->ne[2] != 1 || scales->ne[3] != 1 ||
+                audited_k != k || packed_name != base + ".w1a1_packed" || scale_name != base + ".w1a1_scale") {
+            throw std::runtime_error("EAGLE3 W1A8 tensor type/shape/audit or dense-shadow mismatch: " + weight);
+        }
+        binary.packed = create_tensor(LLM_TN_IMPL(LLM_ARCH_EAGLE3, tensor, "w1a1_packed", bid, -1), {(k + 31) / 32, rows}, 0);
+        binary.scales = create_tensor(LLM_TN_IMPL(LLM_ARCH_EAGLE3, tensor, "w1a1_scale", bid, -1), {rows}, 0);
+        binary.logical_k = k;
+        dense = nullptr;
+        LLAMA_LOG_INFO("%s: W1A8 packed %s K=%lld rows=%lld bytes=%zu\n", __func__, weight.c_str(),
+                       (long long) k, (long long) rows, ggml_nbytes(binary.packed) + ggml_nbytes(binary.scales));
+    };
+
     // Get vocab size from the d2t tensor in the GGUF file (optional - only needed if eagle3 has different vocab_size than target)
     // d2t: draft to target vocabulary mapping
     int64_t n_draft_vocab = n_vocab;  // Default: same as target vocab
@@ -55,7 +157,7 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
     }
 
     // Feature fusion layer: projects 3 target layers to draft hidden size
-    fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {n_embd_inp, n_embd}, 0);
+    load_linear(LLM_TENSOR_FC, -1, n_embd_inp, n_embd, fc, fc_w1a8);
 
     // RMSNorm on the fused target features (input to fc), only when norm_before_fc is set.
     if (hparams.norm_before_fc) {
@@ -64,11 +166,14 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
 
     // Output layer (uses draft vocab size)
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_draft_vocab}, TENSOR_NOT_REQUIRED);
+    load_linear(LLM_TENSOR_OUTPUT, -1, n_embd, n_draft_vocab, output, output_w1a8, TENSOR_NOT_REQUIRED);
 
     // Token embeddings (optional - Llama 3.3 70B EAGLE3 has its own)
     const struct ggml_tensor * tok_embd_meta = ml->get_tensor_meta(tn(LLM_TENSOR_TOKEN_EMBD, "weight").str().c_str());
     if (tok_embd_meta) {
+        if (eagle_w1a8) {
+            throw std::runtime_error("W1A8 EAGLE must borrow exact target embeddings; private embedding rejected");
+        }
         const int64_t n_target_vocab = tok_embd_meta->ne[1];
         tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_target_vocab}, 0);
         LLAMA_LOG_INFO("%s: EAGLE3 using its own token_embd (vocab = %lld)\n", __func__, (long long)n_target_vocab);
@@ -85,15 +190,15 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
         layer.attn_norm_2 = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", i), {n_embd}, 0);
 
         // Attention takes input_embeds_normed + fused_target_normed as input
-        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd_attn_input, n_embd_head_k * n_head}, 0);
-        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd_attn_input, n_embd_k_gqa}, 0);
-        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd_attn_input, n_embd_v_gqa}, 0);
-        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+        load_linear(LLM_TENSOR_ATTN_Q, i, n_embd_attn_input, n_embd_head_k * n_head, layer.wq, layer.wq_w1a8);
+        load_linear(LLM_TENSOR_ATTN_K, i, n_embd_attn_input, n_embd_k_gqa, layer.wk, layer.wk_w1a8);
+        load_linear(LLM_TENSOR_ATTN_V, i, n_embd_attn_input, n_embd_v_gqa, layer.wv, layer.wv_w1a8);
+        load_linear(LLM_TENSOR_ATTN_OUT, i, n_embd_head_k * n_head, n_embd, layer.wo, layer.wo_w1a8);
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+        load_linear(LLM_TENSOR_FFN_GATE, i, n_embd, n_ff, layer.ffn_gate, layer.ffn_gate_w1a8);
+        load_linear(LLM_TENSOR_FFN_DOWN, i, n_ff, n_embd, layer.ffn_down, layer.ffn_down_w1a8);
+        load_linear(LLM_TENSOR_FFN_UP, i, n_embd, n_ff, layer.ffn_up, layer.ffn_up_w1a8);
 
         // rope_freqs for llama3 rope scaling (optional - only if eagle3 config has rope_scaling)
         layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED);
@@ -134,7 +239,10 @@ llama_model_eagle3::graph<true>::graph(const llama_model & model, const llm_grap
     }
 
     // Feature fusion layer
-    cur = build_lora_mm(model.fc, cur);
+    cur = model.fc_w1a8.packed
+        ? ggml_w1ax_mul_mat(ctx0, model.fc_w1a8.packed, model.fc_w1a8.scales,
+                           cur, model.fc_w1a8.logical_k, 8)
+        : build_lora_mm(model.fc, cur);
     cb(cur, "fc_out", -1);
 
     // Output: g_embeddings e.g. [4096, n_tokens]
@@ -154,6 +262,19 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
     GGML_ASSERT(n_layer == 1);  // eagle3 has only one decoder layer
+
+    auto project = [&](ggml_tensor * dense, const llama_w1a8_linear & binary,
+                       ggml_tensor * acts, ggml_tensor * shared = nullptr) {
+        if (!binary.packed) {
+            return build_lora_mm(dense, acts);
+        }
+        if (!ggml_is_contiguous(acts)) {
+            acts = ggml_cont(ctx0, acts);
+        }
+        return shared
+            ? ggml_w1ax_mul_mat_shared(ctx0, binary.packed, binary.scales, shared, binary.logical_k, 8)
+            : ggml_w1ax_mul_mat(ctx0, binary.packed, binary.scales, acts, binary.logical_k, 8);
+    };
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
@@ -221,13 +342,14 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
         cb(cur, "concat_embd", il);
 
         // Self-attention with concatenated input
-        ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur);
+        ggml_tensor * qkv_pack = model.eagle_w1a8 ? ggml_w1ax_pack(ctx0, cur, 8) : nullptr;
+        ggml_tensor * Qcur = project(model.layers[il].wq, model.layers[il].wq_w1a8, cur, qkv_pack);
         cb(Qcur, "Qcur", il);
 
-        ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+        ggml_tensor * Kcur = project(model.layers[il].wk, model.layers[il].wk_w1a8, cur, qkv_pack);
         cb(Kcur, "Kcur", il);
 
-        ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
+        ggml_tensor * Vcur = project(model.layers[il].wv, model.layers[il].wv_w1a8, cur, qkv_pack);
         cb(Vcur, "Vcur", il);
 
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
@@ -253,8 +375,11 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
         cb(Kcur, "Kcur_rope", il);
 
         cur = build_attn(inp_attn,
-                model.layers[il].wo, NULL, nullptr,
+                model.layers[il].wo_w1a8.packed ? nullptr : model.layers[il].wo, NULL, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        if (model.layers[il].wo_w1a8.packed) {
+            cur = project(nullptr, model.layers[il].wo_w1a8, cur);
+        }
 
         // Add residual and update it
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
@@ -266,12 +391,20 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
                 LLM_NORM_RMS, il);
         cb(cur, "post_attn_norm", il);
 
-        cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        if (model.eagle_w1a8) {
+            ggml_tensor * gate_up = ggml_w1ax_pack(ctx0, cur, 8);
+            ggml_tensor * up = project(nullptr, model.layers[il].ffn_up_w1a8, cur, gate_up);
+            ggml_tensor * gate = project(nullptr, model.layers[il].ffn_gate_w1a8, cur, gate_up);
+            cur = ggml_mul(ctx0, ggml_silu(ctx0, gate), up);
+            cur = project(nullptr, model.layers[il].ffn_down_w1a8, cur);
+        } else {
+            cur = build_ffn(cur,
+                    model.layers[il].ffn_up,   NULL, NULL,
+                    model.layers[il].ffn_gate, NULL, NULL,
+                    model.layers[il].ffn_down, NULL, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(cur, "ffn_out", il);
 
         // Output norm with residual
@@ -295,14 +428,14 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
     // lm_head - projects to draft vocabulary
     // if the draft has no own output projection, inherit the target model's lm_head
     auto * output = model.output;
-    if (output == nullptr) {
+    if (output == nullptr && !model.output_w1a8.packed) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
 
         GGML_ASSERT(model_other->output != nullptr && "EAGLE3 decoder requires an output projection (own or from target model)");
         output = model_other->output;
     }
-    cur = build_lora_mm(output, cur);
+    cur = project(output, model.output_w1a8, cur);
 
     if (model.d2t) {
         const int64_t n_draft_vocab = cur->ne[0];

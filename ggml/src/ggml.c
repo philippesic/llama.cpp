@@ -1116,9 +1116,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "W1A1_MUL_MAT",
+    "W1AX_PACK",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1232,9 +1235,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "w1a8(X,s,Y)",
+    "w1a8_pack(Y)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3385,6 +3391,47 @@ enum ggml_prec ggml_prec_get_src(
         default:
             return GGML_PREC_UNDEFINED;
     };
+}
+
+// Fixed row W1A8. These constructors keep packing explicit in the graph.
+struct ggml_tensor * ggml_w1ax_pack(
+        struct ggml_context * ctx, struct ggml_tensor * activations, int32_t bits) {
+    GGML_ASSERT((bits == 1 || bits == 2 || bits == 4 || bits == 8) && activations != NULL && activations->type == GGML_TYPE_F32);
+    GGML_ASSERT(activations->ne[0] > 0 && activations->ne[0] % 32 == 0 && activations->ne[0] <= INT32_MAX/127);
+    GGML_ASSERT(activations->ne[1] > 0 && activations->ne[1] <= 65535);
+    GGML_ASSERT(activations->ne[2] == 1 && activations->ne[3] == 1);
+    if (!ggml_is_contiguous(activations)) activations = ggml_cont(ctx, activations);
+    const struct ggml_w1ax_pack_layout layout = ggml_w1ax_pack_layout(activations->ne[0], activations->ne[1], bits);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, layout.total_words);
+    result->op = GGML_OP_W1AX_PACK;
+    result->src[0] = activations;
+    ggml_set_op_params_i32(result, 0, bits);
+    GGML_ASSERT(ggml_w1ax_is_supported(result));
+    return result;
+}
+
+struct ggml_tensor * ggml_w1ax_mul_mat_shared(
+        struct ggml_context * ctx, struct ggml_tensor * weights, struct ggml_tensor * scales,
+        struct ggml_tensor * packed, int64_t k, int32_t bits) {
+    GGML_ASSERT((bits == 1 || bits == 2 || bits == 4 || bits == 8) && packed != NULL && packed->op == GGML_OP_W1AX_PACK);
+    GGML_ASSERT(ggml_w1ax_is_supported(packed) && packed->src[0]->ne[0] == k);
+    GGML_ASSERT(weights != NULL && scales != NULL);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, weights->ne[1], packed->src[0]->ne[1]);
+    result->op = GGML_OP_W1A1_MUL_MAT;
+    result->src[0] = weights;
+    result->src[1] = scales;
+    result->src[2] = packed->src[0];
+    result->src[3] = packed;
+    ggml_set_op_params(result, &k, sizeof(k));
+    ggml_set_op_params_i32(result, 2, bits);
+    GGML_ASSERT(ggml_w1ax_is_supported(result));
+    return result;
+}
+
+struct ggml_tensor * ggml_w1ax_mul_mat(
+        struct ggml_context * ctx, struct ggml_tensor * weights, struct ggml_tensor * scales,
+        struct ggml_tensor * activations, int64_t k, int32_t bits) {
+    return ggml_w1ax_mul_mat_shared(ctx, weights, scales, ggml_w1ax_pack(ctx, activations, bits), k, bits);
 }
 
 // ggml_mul_mat
@@ -7326,6 +7373,8 @@ static void ggml_compute_backward(
         case GGML_OP_NONE: {
             // noop
         } break;
+        case GGML_OP_W1A1_MUL_MAT:
+        case GGML_OP_W1AX_PACK:
         case GGML_OP_COUNT:
         default: {
             GGML_ABORT("%s: unsupported ggml op for backward pass: %s\n", __func__, ggml_op_name(tensor->op));

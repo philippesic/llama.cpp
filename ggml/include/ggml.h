@@ -606,6 +606,10 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        // Appended fixed row W1A8 ops: preserve all pre-existing enum values.
+        GGML_OP_W1A1_MUL_MAT,
+        GGML_OP_W1AX_PACK,
+
         GGML_OP_COUNT,
     };
 
@@ -1495,6 +1499,22 @@ extern "C" {
     // A: k columns, n rows => [ne03, ne02, n, k]
     // B: k columns, m rows  (i.e. we transpose it internally) => [ne03 * x, ne02 * y, m, k]
     // result is n columns, m rows => [ne03 * x, ne02 * y, m, n]
+    // Fixed row W1A8. Signs: I32 [ceil(K/32), M], bit1=+1, little bit order;
+    // scales: F32 [M]; activations: F32 [K,N]. Only activation_bits=8 and
+    // positive K divisible by32 are supported; N is1..65535.
+    // Packing stores token-major int8 codes in ceil(K*N/4) I32 words followed
+    // by N F32 per-token scales. Direct matmul adds an explicit pack node.
+    GGML_API struct ggml_tensor * ggml_w1ax_pack(
+            struct ggml_context * ctx, struct ggml_tensor * activations, int32_t activation_bits);
+    GGML_API struct ggml_tensor * ggml_w1ax_mul_mat(
+            struct ggml_context * ctx, struct ggml_tensor * packed_weights,
+            struct ggml_tensor * weight_scales, struct ggml_tensor * activations,
+            int64_t logical_k, int32_t activation_bits);
+    GGML_API struct ggml_tensor * ggml_w1ax_mul_mat_shared(
+            struct ggml_context * ctx, struct ggml_tensor * packed_weights,
+            struct ggml_tensor * weight_scales, struct ggml_tensor * packed_activations,
+            int64_t logical_k, int32_t activation_bits);
+
     GGML_API struct ggml_tensor * ggml_mul_mat(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

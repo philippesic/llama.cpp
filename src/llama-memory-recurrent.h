@@ -185,7 +185,10 @@ public:
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
 
+    uint32_t get_n_rs_seq() const;
+
     int32_t s_copy(int i) const;
+    int32_t s_copy_raw(int i) const;
 
 private:
     const llama_memory_status status;

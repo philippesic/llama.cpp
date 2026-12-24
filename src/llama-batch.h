@@ -80,7 +80,12 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    const struct ggml_tensor * embd_dev = nullptr;
+    int64_t embd_dev_row0 = 0;
 };
+
+float * llama_ubatch_embd_device_marker();
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
 #define ASSERT_EMBD_OR_TOKEN(ubatch) GGML_ASSERT(!(ubatch).is_mixed() && "mixed token/embd ubatch is not supported here")
@@ -123,6 +128,10 @@ struct llama_batch_ext {
     std::vector<float> embd;
     std::vector<float> state;
 
+    bool embd_device = false;
+    const struct ggml_tensor * embd_dev = nullptr;
+    int64_t embd_dev_row0 = 0;
+
     llama_batch_ext(llama_context * ctx);
 
     // build without a llama_context, used by tests
@@ -144,6 +153,7 @@ struct llama_batch_ext {
     bool add_seq(int32_t idx, llama_seq_id seq_id);
     bool set_token_id(int32_t idx, llama_token id);
     bool set_token_embd(int32_t idx, llama_embd embd_in);
+    bool set_token_embd_device(int32_t idx);
     bool set_token_state(int32_t idx, llama_embd state_in);
     bool set_token_pos(int32_t idx, const llama_pos * pos_in);
     bool set_output(int32_t idx, bool output_last);
@@ -221,6 +231,8 @@ private:
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext
+    const struct ggml_tensor *  embd_dev = nullptr;
+    int64_t                     embd_dev_row0 = 0;
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below

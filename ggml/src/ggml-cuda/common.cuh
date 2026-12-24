@@ -32,6 +32,40 @@
 #include <utility>
 #include <vector>
 
+// Opt-in consistency for small speculative decode batches. The value is the
+// largest batch that uses single-token arithmetic; 0 preserves normal dispatch.
+static inline int ggml_cuda_decode_consistent_limit() {
+    static const int limit = [] {
+        const char * value = std::getenv("GGML_CUDA_DECODE_CONSISTENT");
+        return value ? std::max(0, std::atoi(value)) : 0;
+    }();
+    return limit;
+}
+
+static inline int ggml_cuda_dc_split_kv() {
+    static const int val = [] {
+        const char * value = std::getenv("GGML_CUDA_DECODE_CONSISTENT_SPLIT_KV");
+        return value ? std::max(1, std::atoi(value)) : 8;
+    }();
+    return val;
+}
+
+static inline bool ggml_cuda_dc_safe_fusion() {
+    static const bool val = [] {
+        const char * value = std::getenv("GGML_CUDA_DECODE_CONSISTENT_SAFE_FUSION");
+        return value == nullptr || std::atoi(value) > 0;
+    }();
+    return val;
+}
+
+static inline bool ggml_cuda_dc_wide_mmvq() {
+    static const bool val = [] {
+        const char * value = std::getenv("GGML_CUDA_DECODE_CONSISTENT_WIDE_MMVQ");
+        return value == nullptr || std::atoi(value) > 0;
+    }();
+    return val;
+}
+
 #if defined(GGML_USE_HIP)
 #include "vendors/hip.h"
 #elif defined(GGML_USE_MUSA)

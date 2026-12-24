@@ -456,12 +456,11 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 2:
             case 3:
             case 4:
-                return 4;
             case 5:
             case 6:
             case 7:
             case 8:
-                return 2;
+                return 4;
             default:
                 return 1;
         }

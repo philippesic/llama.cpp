@@ -20,7 +20,11 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <condition_variable>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -51,6 +55,7 @@
 #include <io.h>
 #else
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -2395,6 +2400,142 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+struct common_state_pool {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::multimap<size_t, void *> idle;
+    std::unordered_map<void *, size_t> caps;
+    size_t idle_bytes = 0;
+    size_t recent[4] = { 0, 0, 0, 0 };
+    size_t n_recent = 0;
+    bool   worker = false;
+};
+
+static common_state_pool & common_state_pool_get() {
+    static common_state_pool * pool = new common_state_pool();
+    return *pool;
+}
+
+static constexpr size_t COMMON_STATE_POOL_MIN  = 1u << 20;
+static constexpr size_t COMMON_STATE_POOL_ALGN = 2u << 20;
+static constexpr size_t COMMON_STATE_IDLE_MAX  = (size_t) 2 << 30;
+static constexpr size_t COMMON_STATE_RESERVE   = 4;
+
+static void * common_state_map(size_t cap) {
+#if defined(__linux__)
+    void * ptr = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+#else
+    return ::operator new(cap);
+#endif
+}
+
+static void common_state_unmap(void * ptr, size_t cap) {
+#if defined(__linux__)
+    munmap(ptr, cap);
+#else
+    GGML_UNUSED(cap);
+    ::operator delete(ptr);
+#endif
+}
+
+static size_t common_state_reserve_cap(const common_state_pool & pool) {
+    size_t cap = 0;
+    for (size_t i = 0; i < std::min<size_t>(pool.n_recent, 4); ++i) {
+        cap = std::max(cap, pool.recent[i]);
+    }
+    return cap;
+}
+
+static size_t common_state_reserve_count(const common_state_pool & pool, size_t cap) {
+    size_t count = 0;
+    for (auto it = pool.idle.lower_bound(cap); it != pool.idle.end(); ++it) {
+        count++;
+    }
+    return count;
+}
+
+static void common_state_reserve_loop() {
+    auto & pool = common_state_pool_get();
+    std::unique_lock<std::mutex> lock(pool.mtx);
+    while (true) {
+        pool.cv.wait(lock, [&] {
+            const size_t cap = common_state_reserve_cap(pool);
+            return cap > 0 && common_state_reserve_count(pool, cap) < COMMON_STATE_RESERVE &&
+                   pool.idle_bytes + cap <= COMMON_STATE_IDLE_MAX;
+        });
+        const size_t cap = common_state_reserve_cap(pool);
+        lock.unlock();
+        void * ptr = nullptr;
+        try {
+            ptr = common_state_map(cap);
+            std::memset(ptr, 0, cap);
+        } catch (const std::bad_alloc &) {
+            ptr = nullptr;
+        }
+        lock.lock();
+        if (ptr == nullptr) {
+            pool.n_recent = 0;
+            continue;
+        }
+        pool.caps[ptr] = cap;
+        pool.idle.emplace(cap, ptr);
+        pool.idle_bytes += cap;
+    }
+}
+
+void * common_state_alloc(size_t size, bool pooled) {
+    if (!pooled || size < COMMON_STATE_POOL_MIN) {
+        return ::operator new(size);
+    }
+    auto & pool = common_state_pool_get();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    const size_t cap = GGML_PAD(size + size/8, COMMON_STATE_POOL_ALGN);
+    pool.recent[pool.n_recent++ % 4] = cap;
+    if (!pool.worker) {
+        pool.worker = true;
+        std::thread(common_state_reserve_loop).detach();
+    }
+    void * ptr = nullptr;
+    auto it = pool.idle.lower_bound(size);
+    if (it != pool.idle.end() && it->first <= 2*cap) {
+        ptr = it->second;
+        pool.idle_bytes -= it->first;
+        pool.idle.erase(it);
+    } else {
+        ptr = common_state_map(cap);
+        pool.caps[ptr] = cap;
+    }
+    pool.cv.notify_one();
+    return ptr;
+}
+
+void common_state_free(void * ptr, size_t size) {
+    if (ptr == nullptr) {
+        return;
+    }
+    if (size >= COMMON_STATE_POOL_MIN) {
+        auto & pool = common_state_pool_get();
+        std::lock_guard<std::mutex> lock(pool.mtx);
+        auto it = pool.caps.find(ptr);
+        if (it != pool.caps.end()) {
+            const size_t cap = it->second;
+            if (pool.idle_bytes + cap <= COMMON_STATE_IDLE_MAX) {
+                pool.idle.emplace(cap, ptr);
+                pool.idle_bytes += cap;
+            } else {
+                pool.caps.erase(it);
+                common_state_unmap(ptr, cap);
+            }
+            return;
+        }
+    }
+    ::operator delete(ptr);
 }
 
 size_t common_prompt_checkpoint::size() const {

@@ -164,6 +164,18 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+LLAMA_API void llama_set_embeddings_layer_inp_device(struct llama_context * ctx, bool value);
+
+LLAMA_API const struct ggml_tensor * llama_get_embeddings_layer_inp_device(struct llama_context * ctx);
+
+LLAMA_API void llama_embeddings_layer_inp_consumed(struct llama_context * ctx, struct llama_context * consumer);
+
+LLAMA_API int32_t llama_batch_ext_add_embd_device(struct llama_batch_ext * batch, llama_seq_id seq_id);
+
+LLAMA_API void llama_batch_ext_set_embd_device(struct llama_batch_ext * batch, const struct ggml_tensor * src, int64_t row0);
+
+LLAMA_API bool llama_model_dflash_device_features(const struct llama_model * model);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //
@@ -171,6 +183,14 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 //
 
 LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+LLAMA_API const int32_t * llama_model_dflash_vocab_shortlist(const struct llama_model * model, size_t * n);
+
+LLAMA_API bool llama_vocab_shortlist_init(struct llama_context * ctx, const int32_t * ids, size_t n, uint32_t rows_per_seq);
+
+LLAMA_API void llama_vocab_shortlist_reset(struct llama_context * ctx, llama_seq_id seq_id);
+
+LLAMA_API uint32_t llama_vocab_shortlist_add(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n);
 
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
