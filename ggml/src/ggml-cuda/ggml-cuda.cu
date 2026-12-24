@@ -9,6 +9,7 @@
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
 #include "ggml-cuda/w1a1.cuh"
+#include "ggml-cuda/wsp.cuh"
 #include "ggml-cuda/argsort.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
@@ -2603,6 +2604,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_RMS_NORM_BACK:
             ggml_cuda_op_rms_norm_back(ctx, dst);
+            break;
+        case GGML_OP_CUSTOM:
+            if (!wsp_supported(dst)) return false;
+            ggml_cuda_wsp(ctx, dst);
             break;
         case GGML_OP_W1AX_PACK:
             ggml_cuda_w1ax_pack(ctx, dst);
@@ -5830,6 +5835,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM:
+            return wsp_supported(op);
         case GGML_OP_W1AX_PACK:
         case GGML_OP_W1A1_MUL_MAT:
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

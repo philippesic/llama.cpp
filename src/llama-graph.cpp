@@ -1,3 +1,4 @@
+#include "llama-wsp.h"
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -1634,6 +1635,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+    if (w->type == GGML_TYPE_I8 && arch == LLM_ARCH_DFLASH) {
+        return llama_wsp_mm(ctx0, w, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur));
+    }
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
 

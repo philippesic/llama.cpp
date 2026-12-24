@@ -170,7 +170,29 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
     uint32_t version = 0;
     const bool binary = ml->get_key("dflash.w1ax.version", version, false);
+    uint32_t wsp_version = 0;
+    const bool wsp = ml->get_key("dflash.wsp.version", wsp_version, false);
+    if (wsp && (!binary || version != 2 || wsp_version != 1)) {
+        throw std::runtime_error("unsupported DFlash WSP version");
+    }
+    if (wsp && (devices.size() != 1 || n_gpu_layers() < hparams.n_layer_all ||
+                std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev))) != "CUDA")) {
+        throw std::runtime_error("WSP v1 requires full offload to one CUDA device");
+    }
+    auto projection = [&](auto name, int64_t k, int64_t rows, int64_t stride, int flags) {
+        if (!wsp) {
+            auto * t = create_tensor(name, {k, rows}, flags);
+            if (t && t->type == GGML_TYPE_I8) throw std::runtime_error("missing WSP version");
+            return t;
+        }
+        auto * t = create_tensor(name, {stride, rows}, 0);
+        if (t->type != GGML_TYPE_I8 || !ggml_is_contiguous(t) || !ggml_is_matrix(t)) {
+            throw std::runtime_error("invalid WSP matrix: " + name.str());
+        }
+        return t;
+    };
     std::set<std::string> declared;
+    if (wsp) LLAMA_LOG_INFO("DFlash WSP v1: 24 attention matrices and packed fusion\n");
     if (binary) {
         uint32_t bits=0;
         std::string profile, order, sign, scale;
@@ -349,7 +371,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         lilicorr_anchor_out_head_b      = create_tensor(tn(LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD, "bias"), { factor },           0);
     }
 
-    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, 0);
+    fc              = projection(tn(LLM_TENSOR_FC, "weight"), n_embd_inp, n_embd, 5936, 0);
     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
     fc_in_s         = create_tensor(tn(LLM_TENSOR_FC,              "input_scale"), { 1 }, TENSOR_NOT_REQUIRED);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
@@ -462,10 +484,10 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
 
-        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head }, 0);
-        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, 0);
-        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
-        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+        layer.wq = projection(tn(LLM_TENSOR_ATTN_Q,   "weight", i), n_embd, n_embd_head_k * n_head, 728, 0);
+        layer.wk = projection(tn(LLM_TENSOR_ATTN_K,   "weight", i), n_embd, n_embd_k_gqa, 728, 0);
+        layer.wv = projection(tn(LLM_TENSOR_ATTN_V,   "weight", i), n_embd, n_embd_v_gqa, i == 0 ? 1368 : (i == 1 || i == 5 ? 1048 : 728), TENSOR_NOT_REQUIRED);
+        layer.wo = projection(tn(LLM_TENSOR_ATTN_OUT, "weight", i), n_embd_head_k * n_head, n_embd, i < 3 ? 1664 : 1152, 0);
 
         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);

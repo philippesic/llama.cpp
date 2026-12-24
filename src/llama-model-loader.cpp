@@ -1,3 +1,4 @@
+#include "llama-wsp.h"
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
@@ -971,6 +972,11 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
                 op_tensor = ggml_mul_mat(ctx, w, b);
             } break;
+        case GGML_OP_CUSTOM:
+            {
+                const auto k = w->ne[0] == 5936 ? 20480 : (w->ne[1] == 2560 ? 4096 : 2560);
+                op_tensor = llama_wsp_mm(ctx, w, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 4));
+            } break;
         case GGML_OP_W1A1_MUL_MAT:
             {
                 // Packed I32 weights must probe their actual operation; ordinary
@@ -1212,7 +1218,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // tensors with "bias" suffix are always used with GGML_OP_ADD or GGML_OP_ADD_ID;
         // embedded-adapter ".lora_a"/".lora_b" tensors are always used with GGML_OP_MUL_MAT_ID
         ggml_op op;
-        if (tn.suffix != nullptr && strcmp(tn.suffix, "w1a1_packed") == 0) {
+        if (t_meta->type == GGML_TYPE_I8 && info.op == GGML_OP_MUL_MAT && get_arch() == LLM_ARCH_DFLASH) {
+            op = GGML_OP_CUSTOM;
+        } else if (tn.suffix != nullptr && strcmp(tn.suffix, "w1a1_packed") == 0) {
             op = GGML_OP_W1A1_MUL_MAT;
         } else if (tn.suffix != nullptr && strcmp(tn.suffix, "w1a1_scale") == 0) {
             op = GGML_OP_MUL;
