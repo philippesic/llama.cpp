@@ -349,6 +349,9 @@ namespace GGUFMeta {
         return true;
     }
 
+    template bool llama_model_loader::get_arr<std::string>(
+        const std::string & key, std::vector<std::string> & result, bool required);
+
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_arr(const std::string & key, std::array<T, N_MAX> & result, bool required) {
         const gguf_context * ctx = metadata;
@@ -968,6 +971,14 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
                 op_tensor = ggml_mul_mat(ctx, w, b);
             } break;
+        case GGML_OP_W1A1_MUL_MAT:
+            {
+                // Packed I32 weights must probe their actual operation; ordinary
+                // I32 matmul capability would incorrectly force them onto CPU.
+                ggml_tensor * scales = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, w->ne[1]);
+                ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0] * 32, 512);
+                op_tensor = ggml_w1ax_mul_mat(ctx, w, scales, b, w->ne[0] * 32, 8);
+            } break;
         case GGML_OP_MUL_MAT_ID:
             {
                 // Used for either MoE expert routing or embedded adapter routing
@@ -1201,7 +1212,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // tensors with "bias" suffix are always used with GGML_OP_ADD or GGML_OP_ADD_ID;
         // embedded-adapter ".lora_a"/".lora_b" tensors are always used with GGML_OP_MUL_MAT_ID
         ggml_op op;
-        if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
+        if (tn.suffix != nullptr && strcmp(tn.suffix, "w1a1_packed") == 0) {
+            op = GGML_OP_W1A1_MUL_MAT;
+        } else if (tn.suffix != nullptr && strcmp(tn.suffix, "w1a1_scale") == 0) {
+            op = GGML_OP_MUL;
+        } else if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
             op = info.op == GGML_OP_MUL_MAT_ID ? GGML_OP_ADD_ID : GGML_OP_ADD;
         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {

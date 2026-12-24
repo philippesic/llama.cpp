@@ -652,6 +652,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
+    // Match the serial Qwen3.5/F16-KV attention path for small decode batches.
+    // The vector path supports multiple query columns; do not switch to MMA's
+    // different Q/softmax arithmetic simply because verification is batched.
+    if (can_use_vector_kernel && Q->ne[0] == 256 && Q->ne[1] <= ggml_cuda_decode_consistent_limit() &&
+            Q->ne[3] == 1 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
+
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel) {

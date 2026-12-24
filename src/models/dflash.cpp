@@ -1,4 +1,5 @@
 #include "models.h"
+#include <set>
 
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -33,6 +34,17 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    {
+        const int64_t shortlist_key = gguf_find_key(ml.metadata, "dflash.vocab_shortlist");
+        if (shortlist_key >= 0) {
+            if (gguf_get_kv_type(ml.metadata, shortlist_key) != GGUF_TYPE_ARRAY ||
+                    gguf_get_arr_type(ml.metadata, shortlist_key) != GGUF_TYPE_INT32) {
+                throw std::runtime_error("dflash.vocab_shortlist must be an int32 array");
+            }
+            const int32_t * shortlist_data = (const int32_t *) gguf_get_arr_data(ml.metadata, shortlist_key);
+            dflash_vocab_shortlist.assign(shortlist_data, shortlist_data + gguf_get_arr_n(ml.metadata, shortlist_key));
+        }
+    }
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk, has_lilicorr);
     ml.get_key(LLM_KV_LILICORR_NUM_HEADS,      hparams.lilicorr_num_heads,      has_lilicorr);
@@ -156,6 +168,70 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
+    uint32_t version = 0;
+    const bool binary = ml->get_key("dflash.w1ax.version", version, false);
+    std::set<std::string> declared;
+    if (binary) {
+        uint32_t bits=0;
+        std::string profile, order, sign, scale;
+        std::vector<std::string> names;
+        ml->get_key("dflash.w1ax.activation_bits", bits);
+        ml->get_key("dflash.w1ax.profile", profile);
+        ml->get_key("dflash.w1ax.bit_order", order);
+        ml->get_key("dflash.w1ax.sign_rule", sign);
+        ml->get_key("dflash.w1ax.scale_rule", scale);
+        ml->get_arr("dflash.w1ax.tensors", names);
+        declared.insert(names.begin(), names.end());
+        std::set<std::string> expected;
+        for(int i=0;i<6;++i) for(auto p : {"gate","up","down"}) expected.insert("blk."+std::to_string(i)+".ffn_"+p+".weight");
+        const std::vector<int32_t> taps={2,6,10,14,18,22,26,30};
+        bool ok=(version==1 || version==2) && bits==8 && profile=="ffn18" && order=="little" &&
+            sign=="nonnegative_is_one" && scale=="f32_learned_nonnegative" &&
+            declared==expected && names.size()==18 && n_layer==6 && n_embd==2560 &&
+            target_layer_ids==taps && hparams.dflash_block_size==16 && hparams.n_swa==4096 &&
+            hparams.rope_freq_base_train==10000000.0f && hparams.llm_ffn_op==LLM_FFN_SILU &&
+            !hparams.dsv4_hc_mult && !hparams.dflash_conv_kernel_size && !hparams.lilicorr_layers;
+        for(int i=0;i<n_layer;++i) ok=ok && hparams.n_ff(i)==9216 && hparams.n_head(i)==32 &&
+            hparams.n_head_kv(i)==8 && hparams.is_swa_impl[i]==(i<5);
+        for(auto name : {"markov_w1.weight","selector_hidden.weight","d2t"}) ok=ok && !ml->get_tensor_meta(name); if(version==1) ok=ok && !ml->get_tensor_meta("output.weight");
+        const auto anchor_it=gguf_kv.find("dflash.sample_from_anchor");
+        const bool anchor=anchor_it!=gguf_kv.end() && anchor_it->second=="true";
+        if(!ok || anchor || vocab.token_mask()<0 || vocab.token_mask()>=n_vocab) throw std::runtime_error("unsupported modern DFlash W1A8 contract");
+        LLAMA_LOG_INFO("DFlash W1A8: admitted modern ffn18 packed profile\n");
+    }
+    for(const auto & item : ml->weights_map) {
+        const std::string name=item.first;
+        for(auto suffix : {".w1a1_packed",".w1a1_scale",".w1ax_midpoint"}) {
+            const std::string end=suffix;
+            if(name.size()>=end.size() && name.compare(name.size()-end.size(),end.size(),end)==0 &&
+                (!binary || (end==".w1ax_midpoint" && version!=2) || !declared.count(name.substr(0,name.size()-end.size())+".weight")))
+                throw std::runtime_error("undeclared DFlash packed tensor: "+name);
+        }
+    }
+    auto load_binary = [&](llm_tensor tensor,int bid,int64_t k,int64_t rows,ggml_tensor *& dense,llama_w1a8_linear & packed) {
+        if(!binary) {dense=create_tensor(tn(tensor,"weight",bid),{k,rows},0); return;}
+        const std::string name=tn(tensor,"weight",bid).str(), base=name.substr(0,name.size()-7);
+        const auto * pm=ml->get_tensor_meta((base+".w1a1_packed").c_str());
+        const auto * sm=ml->get_tensor_meta((base+".w1a1_scale").c_str());
+        if(k%32 || ml->get_tensor_meta(name.c_str()) || !pm || !sm || pm->type!=GGML_TYPE_I32 || (sm->type!=GGML_TYPE_F32 && sm->type!=GGML_TYPE_F16) ||
+            pm->ne[0]!=k/32 || pm->ne[1]!=rows || pm->ne[2]!=1 || pm->ne[3]!=1 || sm->ne[0]!=rows || sm->ne[1]!=1 || sm->ne[2]!=1 || sm->ne[3]!=1)
+            throw std::runtime_error("DFlash packed shape/type mismatch: "+name);
+        packed.packed=create_tensor(LLM_TN_IMPL(LLM_ARCH_DFLASH,tensor,"w1a1_packed",bid,-1),{k/32,rows},0);
+        packed.scales=create_tensor(LLM_TN_IMPL(LLM_ARCH_DFLASH,tensor,"w1a1_scale",bid,-1),{rows},0);
+        packed.logical_k=k;
+        if(version==2) {
+            uint32_t abits=0, mode=0; float clip=0;
+            ml->get_key(base+".w1ax.bits",abits); ml->get_key(base+".w1ax.mode",mode); const int clip_key = gguf_find_key(ml->metadata,(base+".w1ax.clip").c_str());
+            if(clip_key>=0 && gguf_get_kv_type(ml->metadata,clip_key)==GGUF_TYPE_UINT16) clip=ggml_fp16_to_fp32(gguf_get_val_u16(ml->metadata,clip_key));
+            else ml->get_key(base+".w1ax.clip",clip);
+            if((abits!=1 && abits!=2 && abits!=4 && abits!=8) || mode>2 || !std::isfinite(clip) || (mode && clip<=0)) throw std::runtime_error("invalid quantizer metadata");
+            memcpy(packed.scales->op_params,&abits,4); memcpy((char*)packed.scales->op_params+4,&mode,4); memcpy((char*)packed.scales->op_params+8,&clip,4);
+            create_tensor(tn(tensor,"w1ax_midpoint",bid),{rows},0);
+            if(tensor!=LLM_TENSOR_FFN_UP) create_tensor(tn(tensor,"w1ax_gain",bid),{k},0);
+        }
+        dense=nullptr;
+    };
+
 
     tok_embd        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,       "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
 
@@ -283,6 +359,24 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
     output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
 
+    const auto component_tied_it = gguf_kv.find("dflash.component.tied");
+    const bool component_tied = component_tied_it != gguf_kv.end() && component_tied_it->second == "true";
+    const auto shortlist_rows_it = gguf_kv.find("dflash.vocab_shortlist.rows_only");
+    if (shortlist_rows_it != gguf_kv.end()) {
+        if (shortlist_rows_it->second != "true" || !component_tied || output || tok_embd || n_vocab_draft != n_vocab ||
+                dflash_vocab_shortlist.empty()) {
+            throw std::runtime_error("invalid shortlist-only DFlash vocabulary table");
+        }
+        dflash_shortlist_rows = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "shortlist"), { n_embd, (int64_t) dflash_vocab_shortlist.size() }, 0);
+        if (!ggml_is_quantized(dflash_shortlist_rows->type) || ggml_quantize_requires_imatrix(dflash_shortlist_rows->type)) {
+            throw std::runtime_error("shortlist-only DFlash vocabulary rows need a quantized type without an importance matrix");
+        }
+        LLAMA_LOG_INFO("DFlash shortlist-only vocabulary: %zu %s rows, no full table\n", dflash_vocab_shortlist.size(), ggml_type_name(dflash_shortlist_rows->type));
+    } else if (component_tied) {
+        if (!output || tok_embd) throw std::runtime_error("invalid component tied allocation");
+        tok_embd = output;
+        LLAMA_LOG_INFO("COMPONENT tied head/embedding: same tensor=%p data=%p bytes=%zu type=%s\n", (void*)output, output->data, ggml_nbytes(output), ggml_type_name(output->type));
+    }
     if (hparams.n_lora_kv > 0) {
         const int64_t kv_lora_rank      = hparams.n_lora_kv;
         const int64_t n_embd_head_k_mla = hparams.n_embd_head_k_mla();
@@ -303,9 +397,9 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             layer.wo             = create_tensor(tn(LLM_TENSOR_ATTN_OUT,       "weight", i), { n_head * n_embd_head_v_mla, n_embd }, 0);
 
             layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
-            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
-            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
-            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
+            load_binary(LLM_TENSOR_FFN_GATE, i, n_embd, n_ff, layer.ffn_gate, layer.ffn_gate_w1a8);
+            load_binary(LLM_TENSOR_FFN_DOWN, i, n_ff, n_embd, layer.ffn_down, layer.ffn_down_w1a8);
+            load_binary(LLM_TENSOR_FFN_UP, i, n_embd, n_ff, layer.ffn_up, layer.ffn_up_w1a8);
         }
         return;
     }
@@ -385,9 +479,9 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), { n_head }, TENSOR_NOT_REQUIRED);
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
+        load_binary(LLM_TENSOR_FFN_GATE, i, n_embd, n_ff, layer.ffn_gate, layer.ffn_gate_w1a8);
+        load_binary(LLM_TENSOR_FFN_DOWN, i, n_ff, n_embd, layer.ffn_down, layer.ffn_down_w1a8);
+        load_binary(LLM_TENSOR_FFN_UP, i, n_embd, n_ff, layer.ffn_up, layer.ffn_up_w1a8);
 
         if (conv_meta) {
             const int64_t kernel = hparams.dflash_conv_kernel_size;
@@ -425,7 +519,7 @@ llama_model_dflash::graph<true>::graph(const llama_model & model, const llm_grap
     cur = build_lora_mm(model.fc, cur, model.fc_s);
     cb(cur, "fc_out", -1);
 
-    cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
+    cur = build_norm(cur, model.output_norm_enc->type==GGML_TYPE_F32?model.output_norm_enc:ggml_cast(ctx0,model.output_norm_enc,GGML_TYPE_F32), NULL, LLM_NORM_RMS, -1);
     cb(cur, "enc_norm_out", -1);
 
     ggml_set_output(cur);
@@ -940,19 +1034,32 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     // KV cache injection
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.embd) {
-        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+        ggml_tensor * inp_target = nullptr;
 
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
-        ggml_set_input(inp->embd);
+        if (ubatch.embd_dev) {
+            ggml_tensor * src = const_cast<ggml_tensor *>(ubatch.embd_dev);
+            GGML_ASSERT(src->type == GGML_TYPE_F32 && src->ne[0] * src->ne[2] == n_embd_inp);
+            GGML_ASSERT(ubatch.embd_dev_row0 >= 0 && ubatch.embd_dev_row0 + n_tokens <= src->ne[1]);
 
-        ggml_tensor * inp_target = inp->embd;
+            ggml_tensor * rows = ggml_view_3d(ctx0, src, src->ne[0], n_tokens, src->ne[2], src->nb[1], src->nb[2], ubatch.embd_dev_row0 * src->nb[1]);
+            inp_target = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, rows, 0, 2, 1, 3)), n_embd_inp, n_tokens);
+
+            res->add_input(std::make_unique<llm_graph_input_embd_dev>(ubatch.embd_dev, ubatch.embd_dev_row0));
+        } else {
+            auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+
+            inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
+            ggml_set_input(inp->embd);
+
+            inp_target = inp->embd;
+
+            res->add_input(std::move(inp));
+        }
         cb(inp_target, "inp_target_features", -1);
-
-        res->add_input(std::move(inp));
 
         // fuse the target features through the encoder
         ggml_tensor * inp_g = build_lora_mm(model.fc, inp_target, model.fc_s);
-        inp_g = build_norm(inp_g, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
+        inp_g = build_norm(inp_g, model.output_norm_enc->type==GGML_TYPE_F32?model.output_norm_enc:ggml_cast(ctx0,model.output_norm_enc,GGML_TYPE_F32), NULL, LLM_NORM_RMS, -1);
         cb(inp_g, "inp_g_embeddings", -1);
 
         for (int il = 0; il < n_layer; ++il) {
@@ -965,7 +1072,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+            Kcur = build_norm(Kcur, layer.attn_k_norm->type==GGML_TYPE_F32?layer.attn_k_norm:ggml_cast(ctx0,layer.attn_k_norm,GGML_TYPE_F32), NULL, LLM_NORM_RMS, il);
             if (shared_kv) {
                 Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
             }
@@ -1042,16 +1149,20 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         res->add_input(std::move(inp));
     }
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    const llama_vocab_shortlist * input_rows = cparams.vocab_shortlist;
+    ggml_tensor * inpL = input_rows && input_rows->input_map
+            ? ggml_get_rows(ctx0, input_rows->table, ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, input_rows->input_map, inp_tokens), n_tokens))
+            : ggml_get_rows(ctx0, tok_embd, inp_tokens);
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }
     cb(inpL, "inp_noise_embd", -1);
 
+    bool exec_cropped=false;
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
-        ggml_tensor * noise_norm = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
+        ggml_tensor * noise_norm = build_norm(inpL, layer.attn_norm->type==GGML_TYPE_F32?layer.attn_norm:ggml_cast(ctx0,layer.attn_norm,GGML_TYPE_F32), NULL, LLM_NORM_RMS, il);
         cb(noise_norm, "noise_norm", il);
 
         ggml_tensor * attn_dynamic = nullptr;
@@ -1070,8 +1181,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
-        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        Qcur = build_norm(Qcur, layer.attn_q_norm->type==GGML_TYPE_F32?layer.attn_q_norm:ggml_cast(ctx0,layer.attn_q_norm,GGML_TYPE_F32), NULL, LLM_NORM_RMS, il);
+        Kcur = build_norm(Kcur, layer.attn_k_norm->type==GGML_TYPE_F32?layer.attn_k_norm:ggml_cast(ctx0,layer.attn_k_norm,GGML_TYPE_F32), NULL, LLM_NORM_RMS, il);
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -1102,10 +1213,13 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             cb(cur, "attn_post_norm", il);
         }
 
+        if (il==n_layer-1 && n_outputs<n_tokens && !cparams.embeddings && !cparams.embeddings_nextn && !model.dspark_markov_w1 && !model.dflash_selector_hidden && !model.lilicorr_pass_hidden_proj) {
+            auto* ids=build_inp_out_ids();cur=ggml_get_rows(ctx0,cur,ids);inpL=ggml_get_rows(ctx0,inpL,ids);exec_cropped=true;
+        }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
         cb(ffn_inp, "ffn_inp", il);
 
-        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
+        cur = build_norm(ffn_inp, layer.ffn_norm->type==GGML_TYPE_F32?layer.ffn_norm:ggml_cast(ctx0,layer.ffn_norm,GGML_TYPE_F32), NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
         ggml_tensor * ffn_dynamic = nullptr;
@@ -1115,12 +1229,36 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             cb(cur, "ffn_conv_in", il);
         }
 
+        if (layer.ffn_up_w1a8.packed) {
+            auto tensor=[&](const std::string &n) { return const_cast<ggml_tensor *>(model.get_tensor(n.c_str())); };
+            auto pack=[&](ggml_tensor * input, const llama_w1a8_linear &p, const std::string &base) {
+                auto gain=tensor(base+".w1ax_gain"); if(gain && gain->type!=GGML_TYPE_F32) gain=ggml_cast(ctx0,gain,GGML_TYPE_F32);
+                int bits=p.scales->op_params[0]; if(!bits) bits=8;
+                auto result=ggml_w1ax_pack(ctx0,input,bits); result->src[1]=gain;
+                if(p.scales->op_params[0]) memcpy((char*)result->op_params+4,(char*)p.scales->op_params+4,8);
+                return result;
+            };
+            auto project=[&](const llama_w1a8_linear &p,ggml_tensor *packed,const std::string &base) {
+                int bits=p.scales->op_params[0]; if(!bits) bits=8;
+                auto result=ggml_w1ax_mul_mat_shared(ctx0,p.packed,p.scales->type==GGML_TYPE_F32?p.scales:ggml_cast(ctx0,p.scales,GGML_TYPE_F32),packed,p.logical_k,bits);
+                result->src[4]=tensor(base+".w1ax_midpoint"); if(result->src[4] && result->src[4]->type!=GGML_TYPE_F32) result->src[4]=ggml_cast(ctx0,result->src[4],GGML_TYPE_F32); return result;
+            };
+            const std::string base="blk."+std::to_string(il)+".ffn_";
+            if(memcmp(layer.ffn_gate_w1a8.scales->op_params,layer.ffn_up_w1a8.scales->op_params,12)) throw std::runtime_error("gate/up quantizers must match");
+            auto packed=pack(cur,layer.ffn_gate_w1a8,base+"gate");
+            auto up=project(layer.ffn_up_w1a8,packed,base+"up");
+            auto gate=project(layer.ffn_gate_w1a8,packed,base+"gate");
+            cur=ggml_mul(ctx0,up,ggml_silu(ctx0,gate));
+            auto down=pack(cur,layer.ffn_down_w1a8,base+"down");
+            cur=project(layer.ffn_down_w1a8,down,base+"down");
+        } else {
         cur = build_ffn(cur,
                 layer.ffn_up,   NULL, layer.ffn_up_s,
                 layer.ffn_gate, NULL, layer.ffn_gate_s,
                 layer.ffn_down, NULL, layer.ffn_down_s,
                 NULL,
                 hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        }
         cb(cur, "ffn_out", il);
 
         if (ffn_dynamic) {
@@ -1142,7 +1280,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         inpL = cur;
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
+    ggml_tensor * cur = build_norm(inpL, model.output_norm->type==GGML_TYPE_F32?model.output_norm:ggml_cast(ctx0,model.output_norm,GGML_TYPE_F32), NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
     res->t_embd = cur;
@@ -1158,7 +1296,38 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         output_s = model_other->output_s;
     }
 
-    cur = build_lora_mm(output, cur, output_s);
+    if (!exec_cropped && n_outputs<n_tokens && !model.dspark_markov_w1 && !model.dflash_selector_hidden && !model.lilicorr_pass_hidden_proj) cur=ggml_get_rows(ctx0,cur,build_inp_out_ids());
+    const llama_vocab_shortlist * shortlist = cparams.vocab_shortlist;
+    if (shortlist && (shortlist->input_map || (shortlist->source == output && !output_s)) && !model.d2t && !model.dspark_markov_w1 && !model.dflash_selector_hidden && !model.lilicorr_pass_hidden_proj) {
+        const int64_t n_columns = cur->ne[1];
+        ggml_tensor * scored = ggml_mul_mat(ctx0, shortlist->rows, cur);
+        if (prec_policy) {
+            prec_policy->apply(scored);
+        }
+        cb(scored, "result_output_shortlist", -1);
+        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, shortlist->n_vocab, n_columns), -INFINITY);
+        logits = ggml_set_rows(ctx0, logits,
+                ggml_reshape_3d(ctx0, scored, 1, shortlist->rows->ne[1], n_columns),
+                ggml_reshape_3d(ctx0, shortlist->ids, shortlist->ids->ne[0], 1, 1));
+        if (shortlist->request_rows) {
+            auto inp_shortlist = std::make_unique<llm_graph_input_vocab_shortlist>(shortlist);
+            inp_shortlist->mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, shortlist->request_rows->ne[1], n_columns);
+            ggml_set_input(inp_shortlist->mask);
+            ggml_tensor * requested = ggml_mul_mat(ctx0, shortlist->request_rows, cur);
+            if (prec_policy) {
+                prec_policy->apply(requested);
+            }
+            cb(requested, "result_output_request", -1);
+            requested = ggml_add(ctx0, requested, inp_shortlist->mask);
+            res->add_input(std::move(inp_shortlist));
+            logits = ggml_set_rows(ctx0, logits,
+                    ggml_reshape_3d(ctx0, requested, 1, shortlist->request_rows->ne[1], n_columns),
+                    ggml_reshape_3d(ctx0, shortlist->request_ids, shortlist->request_ids->ne[0], 1, 1));
+        }
+        cur = ggml_reshape_2d(ctx0, logits, shortlist->n_vocab, n_columns);
+    } else {
+        cur = build_lora_mm(output, cur, output_s);
+    }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
@@ -1232,7 +1401,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
 
         // fuse the target features through the encoder
         ggml_tensor * inp_g = build_lora_mm(model.fc, inp_target, model.fc_s);
-        inp_g = build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        inp_g = build_norm(inp_g, model.output_norm_enc->type==GGML_TYPE_F32?model.output_norm_enc:ggml_cast(ctx0,model.output_norm_enc,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, -1);
         cb(inp_g, "inp_g_embeddings", -1);
 
         for (int il = 0; il < n_layer; ++il) {
@@ -1300,7 +1469,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         ggml_tensor * cur = attn_hc.cur;
         cb(cur, "hc_attn_pre", il);
 
-        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(cur, layer.attn_norm->type==GGML_TYPE_F32?layer.attn_norm:ggml_cast(ctx0,layer.attn_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         cur = build_attention(model, inp_attn, cur, inp_pos, il);
@@ -1317,7 +1486,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         cur = ffn_hc.cur;
         cb(cur, "hc_ffn_pre", il);
 
-        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(cur, layer.ffn_norm->type==GGML_TYPE_F32?layer.ffn_norm:ggml_cast(ctx0,layer.ffn_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
         ggml_tensor * moe_out = build_moe_ffn(cur,
@@ -1353,7 +1522,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
     // confidence head input: the reference scores the pre-norm collapsed hidden state
     res->t_embd = cur;
 
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cur = build_norm(cur, model.output_norm->type==GGML_TYPE_F32?model.output_norm:ggml_cast(ctx0,model.output_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
     // lm_head from the target model (shared via ctx_other)
@@ -1429,7 +1598,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         res->add_input(std::move(inp));
 
         ggml_tensor * inp_g = build_lora_mm(model.fc, inp_target, model.fc_s);
-        inp_g = build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        inp_g = build_norm(inp_g, model.output_norm_enc->type==GGML_TYPE_F32?model.output_norm_enc:ggml_cast(ctx0,model.output_norm_enc,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, -1);
         cb(inp_g, "main_x", -1);
 
         for (int il = 0; il < n_layer; ++il) {
@@ -1506,7 +1675,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         }
         cb(cur, "hc_attn_pre", il);
 
-        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(cur, layer.attn_norm->type==GGML_TYPE_F32?layer.attn_norm:ggml_cast(ctx0,layer.attn_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         // non-causal draft context: block queries see the main-KV ring plus every block key
@@ -1560,7 +1729,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         cur = build_hc_pre(inpL, attn_mix.pre, il);
         cb(cur, "hc_ffn_pre", il);
 
-        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(cur, layer.ffn_norm->type==GGML_TYPE_F32?layer.ffn_norm:ggml_cast(ctx0,layer.ffn_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
         ggml_tensor * moe_out = build_moe_ffn(cur,
@@ -1600,7 +1769,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     // confidence head takes the un-normed collapsed state
     res->t_embd = cur;
 
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cur = build_norm(cur, model.output_norm->type==GGML_TYPE_F32?model.output_norm:ggml_cast(ctx0,model.output_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
     auto * output   = model.output;
@@ -1679,7 +1848,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llama_model
         res->add_input(std::move(inp));
 
         ggml_tensor * inp_g = build_lora_mm(model.fc, inp_target, model.fc_s);
-        inp_g = build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        inp_g = build_norm(inp_g, model.output_norm_enc->type==GGML_TYPE_F32?model.output_norm_enc:ggml_cast(ctx0,model.output_norm_enc,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, -1);
         cb(inp_g, "main_x", -1);
 
         for (int il = 0; il < n_layer; ++il) {
@@ -1742,7 +1911,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llama_model
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
-        ggml_tensor * cur = build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * cur = build_norm(inpL, layer.attn_norm->type==GGML_TYPE_F32?layer.attn_norm:ggml_cast(ctx0,layer.attn_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         {
@@ -1793,7 +1962,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llama_model
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
         cb(ffn_inp, "ffn_inp", il);
 
-        cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(ffn_inp, layer.ffn_norm->type==GGML_TYPE_F32?layer.ffn_norm:ggml_cast(ctx0,layer.ffn_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
@@ -1807,7 +1976,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llama_model
         cb(inpL, "l_out", il);
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * cur = build_norm(inpL, model.output_norm->type==GGML_TYPE_F32?model.output_norm:ggml_cast(ctx0,model.output_norm,GGML_TYPE_F32), nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 

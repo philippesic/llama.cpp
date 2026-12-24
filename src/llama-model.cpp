@@ -3475,6 +3475,16 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
 
+const int32_t * llama_model_dflash_vocab_shortlist(const llama_model * model, size_t * n) {
+    *n = model->dflash_vocab_shortlist.size();
+    return model->dflash_vocab_shortlist.empty() ? nullptr : model->dflash_vocab_shortlist.data();
+}
+
+bool llama_model_dflash_device_features(const llama_model * model) {
+    const auto & hparams = model->hparams;
+    return model->arch == LLM_ARCH_DFLASH && hparams.n_lora_kv == 0 && hparams.dsv4_hc_mult == 0 && hparams.lilicorr_candidate_topk == 0;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }

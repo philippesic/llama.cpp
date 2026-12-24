@@ -76,6 +76,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
     if (ubatch->embd && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
+        GGML_ASSERT(ubatch->embd_dev == nullptr && "this graph does not read device embedding rows");
 
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -125,8 +126,14 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
     return n;
 }
 
+bool llm_graph_input_embd_dev::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.embd_dev == src && params.ubatch.embd_dev_row0 == row0;
+}
+
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
+
+    res &= params.ubatch.embd_dev == nullptr;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
@@ -409,6 +416,14 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->s_copy(i);
         }
+    }
+    if (s_copy_extra && s_copy_extra->buffer) {
+        const int64_t n_seqs = s_copy_main->ne[0];
+        std::vector<int32_t> extra((size_t) (n_rs - n_seqs));
+        for (int64_t i = n_seqs; i < n_rs; ++i) {
+            extra[(size_t) (i - n_seqs)] = mctx->s_copy_raw((int) i);
+        }
+        ggml_backend_tensor_set(s_copy_extra, extra.data(), 0, extra.size() * sizeof(int32_t));
     }
 }
 
@@ -1134,6 +1149,14 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    if (inp_rs->s_copy_extra && inp_rs->s_copy_extra->buffer) {
+        const int64_t n_seqs = inp_rs->s_copy_main->ne[0];
+        std::vector<int32_t> extra((size_t) (n_rs - n_seqs));
+        for (int64_t i = n_seqs; i < n_rs; ++i) {
+            extra[(size_t) (i - n_seqs)] = mctx->get_recr()->s_copy_raw((int) i);
+        }
+        ggml_backend_tensor_set(inp_rs->s_copy_extra, extra.data(), 0, extra.size() * sizeof(int32_t));
+    }
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1179,6 +1202,14 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
+    }
+    if (inp_rs->s_copy_extra && inp_rs->s_copy_extra->buffer) {
+        const int64_t n_seqs = inp_rs->s_copy_main->ne[0];
+        std::vector<int32_t> extra((size_t) (n_rs - n_seqs));
+        for (int64_t i = n_seqs; i < n_rs; ++i) {
+            extra[(size_t) (i - n_seqs)] = mctx->get_recr()->s_copy_raw((int) i);
+        }
+        ggml_backend_tensor_set(inp_rs->s_copy_extra, extra.data(), 0, extra.size() * sizeof(int32_t));
     }
 }
 
@@ -1236,6 +1267,14 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
+    }
+    if (inp_rs->s_copy_extra && inp_rs->s_copy_extra->buffer) {
+        const int64_t n_seqs = inp_rs->s_copy_main->ne[0];
+        std::vector<int32_t> extra((size_t) (n_rs - n_seqs));
+        for (int64_t i = n_seqs; i < n_rs; ++i) {
+            extra[(size_t) (i - n_seqs)] = mctx->get_recr()->s_copy_raw((int) i);
+        }
+        ggml_backend_tensor_set(inp_rs->s_copy_extra, extra.data(), 0, extra.size() * sizeof(int32_t));
     }
 }
 
@@ -1441,6 +1480,34 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     }
 
     return res;
+}
+
+void llm_graph_input_vocab_shortlist::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(mask && shortlist);
+    const int64_t n_rows = mask->ne[0];
+    const int64_t n_columns = mask->ne[1];
+    std::vector<float> values((size_t) (n_rows * n_columns), -INFINITY);
+    int64_t column = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens && column < n_columns; ++i) {
+        if (ubatch->output && !ubatch->output[i]) {
+            continue;
+        }
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        if (seq_id >= 0 && seq_id < 64) {
+            const uint64_t bit = uint64_t(1) << seq_id;
+            for (int64_t r = 0; r < n_rows; ++r) {
+                if (shortlist->slot_seqs[(size_t) r] & bit) {
+                    values[(size_t) (column * n_rows + r)] = 0.0f;
+                }
+            }
+        }
+        ++column;
+    }
+    ggml_backend_tensor_set(mask, values.data(), 0, ggml_nbytes(mask));
+}
+
+bool llm_graph_input_vocab_shortlist::can_reuse(const llm_graph_params & params) {
+    return mask && params.cparams.vocab_shortlist == shortlist && mask->ne[1] == (int64_t) params.n_outputs;
 }
 
 llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
@@ -3841,9 +3908,9 @@ ggml_tensor * llm_graph_context::build_rs(
            uint32_t   rs_head,
            uint32_t   rs_size,
             int32_t   rs_zero,
-        const llm_graph_get_rows_fn & get_state_rows) const {
+        const llm_graph_get_rows_fn & get_state_rows,
+        ggml_tensor * state_copy_extra) const {
 
-    GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
 
     // Clear a single state which will then be copied to the other cleared states.
@@ -3871,6 +3938,19 @@ ggml_tensor * llm_graph_context::build_rs(
             states_extra,
             ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
 
+    if (state_copy_extra && n_rs > (uint32_t) n_seqs && s->ne[1] > (int64_t) rs_size) {
+        GGML_ASSERT(s->ne[1] % (int64_t) rs_size == 0);
+        const int64_t n_planes = s->ne[1] / (int64_t) rs_size;
+        for (int64_t p = 1; p < n_planes; ++p) {
+            ggml_tensor * plane_p = ggml_view_2d(ctx0, states, state_size, rs_size, states->nb[1], (size_t) p * rs_size * states->nb[1]);
+            ggml_tensor * extra_p = ggml_get_rows(ctx0, plane_p, state_copy_extra);
+            ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0,
+                    extra_p,
+                    ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], ((size_t) p * rs_size + rs_head + n_seqs) * s->nb[1])));
+        }
+    }
+
     return output_states;
 }
 
@@ -3890,6 +3970,11 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
+    if (n_rs > n_seqs && mctx_cur->get_n_rs_seq() > 0) {
+        inp->s_copy_extra = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs - n_seqs);
+        ggml_set_input(inp->s_copy_extra);
+        ggml_set_name(inp->s_copy_extra, "rs_s_copy_extra");
+    }
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
@@ -3919,7 +4004,7 @@ ggml_tensor * llm_graph_context::build_rs(
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
-                    get_state_rows);
+                    get_state_rows, inp->s_copy_extra);
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

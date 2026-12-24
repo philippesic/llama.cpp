@@ -8,6 +8,7 @@
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
+#include "ggml-cuda/w1a1.cuh"
 #include "ggml-cuda/argsort.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
@@ -169,7 +170,7 @@ static bool ggml_cuda_register_host_enabled() {
 }
 
 static bool ggml_cuda_fusion_disabled() {
-    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION") || ggml_cuda_decode_consistent_limit() > 0;
     return disabled;
 }
 
@@ -2129,6 +2130,60 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // Keep activation quantization, reduction topology and floating-point
+    // arithmetic identical to decoding one token. Use independent channels so
+    // tokens still execute in parallel in one kernel, rather than serial decode.
+    if (ne11 > 1 && ne11 <= ggml_cuda_decode_consistent_limit() &&
+            ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst)) {
+        const bool use_q = ggml_cuda_should_use_mmvq(src0->type, cc, 1);
+        const bool use_f = ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, 1);
+        if (use_q && cc == GGML_CUDA_CC_BLACKWELL && src0->ne[0] >= 2560 &&
+                ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                 src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_NVFP4)) {
+            // SM120 uses the same four-warp reduction for one to four columns.
+            // Share weight reads within four-column groups; keep Q8_1 staging.
+            const auto run_group = [&](int64_t count, int64_t groups, int64_t offset) {
+                ggml_tensor columns = *src1;
+                ggml_tensor outputs = *dst;
+                columns.data = (char *) columns.data + offset * columns.nb[1];
+                outputs.data = (char *) outputs.data + offset * outputs.nb[1];
+                columns.ne[1] = outputs.ne[1] = count;
+                columns.ne[2] = outputs.ne[2] = groups;
+                columns.nb[2] = count * columns.nb[1];
+                outputs.nb[2] = count * outputs.nb[1];
+                columns.nb[3] = groups * columns.nb[2];
+                outputs.nb[3] = groups * outputs.nb[2];
+                ggml_cuda_mul_mat_vec_q(ctx, src0, &columns, nullptr, &outputs);
+            };
+            const int64_t groups = ne11 / 4;
+            const int64_t tail = ne11 % 4;
+            if (groups) {
+                run_group(4, groups, 0);
+            }
+            if (tail) {
+                run_group(tail, 1, 4 * groups);
+            }
+            return;
+        }
+        if (use_q || use_f) {
+            ggml_tensor columns = *src1;
+            ggml_tensor outputs = *dst;
+            columns.ne[2] = columns.ne[1];
+            columns.ne[1] = 1;
+            columns.nb[2] = columns.nb[1];
+            outputs.ne[2] = outputs.ne[1];
+            outputs.ne[1] = 1;
+            outputs.nb[2] = outputs.nb[1];
+            if (use_q) {
+                ggml_cuda_mul_mat_vec_q(ctx, src0, &columns, nullptr, &outputs);
+            } else {
+                ggml_cuda_mul_mat_vec_f(ctx, src0, &columns, nullptr, &outputs);
+            }
+            return;
+        }
+    }
+
     if (ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
@@ -2547,6 +2602,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_RMS_NORM_BACK:
             ggml_cuda_op_rms_norm_back(ctx, dst);
+            break;
+        case GGML_OP_W1AX_PACK:
+            ggml_cuda_w1ax_pack(ctx, dst);
+            break;
+        case GGML_OP_W1A1_MUL_MAT:
+            ggml_cuda_w1a1_mul_mat(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
             ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
@@ -3940,7 +4001,14 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
+void ggml_cuda_exec_joint(ggml_backend_cuda_context&,ggml_tensor*,ggml_tensor*);
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_can_fuse_subgraph(cgraph,i,{GGML_OP_W1A1_MUL_MAT,GGML_OP_W1A1_MUL_MAT},{i,i+1})) {
+        auto*a=cgraph->nodes[i];auto*b=cgraph->nodes[i+1];int outputs[]={i,i+1};
+        if(a->src[3]==b->src[3] && ggml_are_same_shape(a,b) && ggml_cuda_check_fusion_memory_ranges(cgraph,i,2,outputs,2)){
+            GGML_LOG_INFO("EXEC_JOINT_FUSION\n");ggml_cuda_exec_joint(*cuda_ctx,a,b);return 1;
+        }
+    }
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
@@ -5758,6 +5826,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     switch (op->op) {
+        case GGML_OP_W1AX_PACK:
+        case GGML_OP_W1A1_MUL_MAT:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            return ggml_w1ax_is_supported(op) &&
+                ggml_cuda_info().devices[dev_ctx->device].warp_size == 32 &&
+                ggml_cuda_info().devices[dev_ctx->device].cc >= 610;
+#else
+            return false;
+#endif
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:
@@ -6242,6 +6319,11 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    // Packing has a flat I32 output, so its apparent batch is one. Prefer the
+    // genuine CUDA path even for serial EAGLE steps with host-supplied features.
+    if (op->op == GGML_OP_W1AX_PACK || op->op == GGML_OP_W1A1_MUL_MAT) {
+        return ggml_backend_cuda_device_supports_op(dev, op);
+    }
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
 

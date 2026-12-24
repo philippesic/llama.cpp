@@ -131,6 +131,21 @@ protected:
 
 using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 
+class llm_graph_input_embd_dev : public llm_graph_input_i {
+public:
+    llm_graph_input_embd_dev(const ggml_tensor * src, int64_t row0) : src(src), row0(row0) {}
+    virtual ~llm_graph_input_embd_dev() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch->embd_dev == src && ubatch->embd_dev_row0 == row0);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const ggml_tensor * src;
+    const int64_t row0;
+};
+
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
@@ -293,6 +308,7 @@ public:
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+    ggml_tensor * s_copy_extra = nullptr; // I32 [n_rs - n_seqs]
 
     const llama_memory_recurrent_context * mctx;
 
@@ -771,6 +787,18 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+};
+
+class llm_graph_input_vocab_shortlist : public llm_graph_input_i {
+public:
+    llm_graph_input_vocab_shortlist(const llama_vocab_shortlist * shortlist) : shortlist(shortlist) {}
+    virtual ~llm_graph_input_vocab_shortlist() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const llama_vocab_shortlist * shortlist;
+    ggml_tensor * mask = nullptr;
 };
 
 //
@@ -1414,7 +1442,8 @@ struct llm_graph_context {
                uint32_t   rs_head,
                uint32_t   rs_size,
                 int32_t   rs_zero,
-            const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+            const llm_graph_get_rows_fn & get_state_rows = nullptr,
+            ggml_tensor * state_copy_extra = nullptr) const;
 
     llm_graph_input_rs * build_rs_inp() const;
 

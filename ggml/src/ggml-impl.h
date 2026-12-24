@@ -28,6 +28,24 @@
 extern "C" {
 #endif
 
+// Fixed A8 layout, in I32-sized words. No grouped/affine/learned extension.
+struct ggml_w1ax_pack_layout {
+    int64_t codes_words;
+    int64_t planes_words;
+    int64_t scale_offset;
+    int64_t total_words;
+};
+
+static inline struct ggml_w1ax_pack_layout ggml_w1ax_pack_layout(int64_t k, int64_t n, int bits) {
+    GGML_ASSERT((bits == 1 || bits == 2 || bits == 4 || bits == 8) && k > 0 && k % 32 == 0 && k <= INT32_MAX/127 && n > 0 && n <= 65535);
+    struct ggml_w1ax_pack_layout layout;
+    layout.codes_words = (k*n + 3)/4;
+    layout.planes_words = 0;
+    layout.scale_offset = layout.codes_words;
+    layout.total_words = layout.scale_offset + 2*n;
+    return layout;
+}
+
 void ggml_print_backtrace(void);
 
 uint64_t ggml_graph_next_uid(void);
@@ -153,6 +171,67 @@ static void ggml_set_op_params(struct ggml_tensor * tensor, const void * params,
 static int32_t ggml_get_op_params_i32(const struct ggml_tensor * tensor, uint32_t i) {
     assert(i < GGML_MAX_OP_PARAMS / sizeof(int32_t));
     return ((const int32_t *)(tensor->op_params))[i];
+}
+
+// Shared CPU/CUDA admission of canonical fixed row-A8 nodes. Backend copies
+// of src3 may be plain tensors, so runtime validation uses the physical layout;
+// the public constructor separately validates the producer op and its history.
+static inline bool ggml_w1ax_is_supported(const struct ggml_tensor * op) {
+    if (op == NULL || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (op->op == GGML_OP_W1AX_PACK) {
+        const struct ggml_tensor * a = op->src[0];
+        if (a == NULL || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) ||
+                a->ne[0] <= 0 || a->ne[0] % 32 != 0 || a->ne[0] > INT32_MAX/127 ||
+                a->ne[1] <= 0 || a->ne[1] > 65535 || a->ne[2] != 1 || a->ne[3] != 1 ||
+                (ggml_get_op_params_i32(op, 0) != 1 && ggml_get_op_params_i32(op, 0) != 2 && ggml_get_op_params_i32(op, 0) != 4 && ggml_get_op_params_i32(op, 0) != 8) || op->type != GGML_TYPE_I32 ||
+                op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
+            return false;
+        }
+        if (op->src[1] && (op->src[1]->type != GGML_TYPE_F32 || op->src[1]->ne[0] != a->ne[0] || ggml_nelements(op->src[1]) != a->ne[0] || !ggml_is_contiguous(op->src[1]))) return false;
+        for (int i = 2; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != NULL) return false;
+        }
+        for (uint32_t i = 3; i < GGML_MAX_OP_PARAMS/sizeof(int32_t); ++i) {
+            if (ggml_get_op_params_i32(op, i) != 0) return false;
+        }
+        if (ggml_get_op_params_i32(op, 1) < 0 || ggml_get_op_params_i32(op, 1) > 2) return false;
+        const struct ggml_w1ax_pack_layout layout = ggml_w1ax_pack_layout(a->ne[0], a->ne[1], ggml_get_op_params_i32(op, 0));
+        return op->ne[0] == layout.total_words;
+    }
+    if (op->op != GGML_OP_W1A1_MUL_MAT || (ggml_get_op_params_i32(op, 2) != 1 && ggml_get_op_params_i32(op, 2) != 2 && ggml_get_op_params_i32(op, 2) != 4 && ggml_get_op_params_i32(op, 2) != 8) ||
+            op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const struct ggml_tensor * w = op->src[0];
+    const struct ggml_tensor * s = op->src[1];
+    const struct ggml_tensor * a = op->src[2];
+    const struct ggml_tensor * p = op->src[3];
+    int64_t k;
+    memcpy(&k, op->op_params, sizeof(k));
+    if (w == NULL || s == NULL || a == NULL || p == NULL || k <= 0 || k % 32 != 0 || k > INT32_MAX/127 ||
+            w->type != GGML_TYPE_I32 || s->type != GGML_TYPE_F32 ||
+            a->type != GGML_TYPE_F32 || p->type != GGML_TYPE_I32 ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(s) ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(p) ||
+            w->ne[0] != (k+31)/32 || w->ne[1] <= 0 || w->ne[1] > INT32_MAX ||
+            w->ne[2] != 1 || w->ne[3] != 1 ||
+            s->ne[0] != w->ne[1] || s->ne[1] != 1 || s->ne[2] != 1 || s->ne[3] != 1 ||
+            a->ne[0] != k || a->ne[1] <= 0 || a->ne[1] > 65535 || a->ne[2] != 1 || a->ne[3] != 1 ||
+            p->ne[1] != 1 || p->ne[2] != 1 || p->ne[3] != 1 ||
+            op->ne[0] != w->ne[1] || op->ne[1] != a->ne[1] || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    if (op->src[4] && (op->src[4]->type != GGML_TYPE_F32 || op->src[4]->ne[0] != w->ne[1] || ggml_nelements(op->src[4]) != w->ne[1])) return false;
+    for (int i = 5; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL) return false;
+    }
+    for (uint32_t i = 3; i < GGML_MAX_OP_PARAMS/sizeof(int32_t); ++i) {
+        if (ggml_get_op_params_i32(op, i) != 0) return false;
+    }
+    const struct ggml_w1ax_pack_layout layout = ggml_w1ax_pack_layout(k, a->ne[1], ggml_get_op_params_i32(op, 2));
+    return p->ne[0] == layout.total_words;
 }
 
 static float ggml_get_op_params_f32(const struct ggml_tensor * tensor, uint32_t i) {

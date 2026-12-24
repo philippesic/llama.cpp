@@ -1214,6 +1214,12 @@ void launch_fattn(
             }
         }
 
+        // A batch-dependent split changes the softmax/reduction arithmetic.
+        // One partition also remains stable across padded KV-length boundaries.
+        if (Q->ne[1] <= ggml_cuda_decode_consistent_limit()) {
+            parallel_blocks = 1;
+        }
+
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];

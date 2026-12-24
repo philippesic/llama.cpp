@@ -4206,6 +4206,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-shortlist"}, "FNAME",
+        "score DFlash drafts over this vocabulary shortlist (little-endian int32 token ids) plus the request's tokens",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.shortlist = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-shortlist-request-rows"}, "N",
+        string_format("rows per sequence for request tokens outside the vocabulary shortlist (default: %d)", params.speculative.draft.shortlist_request_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("shortlist request rows must not be negative");
+            }
+            params.speculative.draft.shortlist_request_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",
